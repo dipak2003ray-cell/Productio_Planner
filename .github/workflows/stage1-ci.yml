@@ -50,7 +50,7 @@ jobs:
           psql -h 127.0.0.1 -U ci_user -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE planner_test;"
 
       - name: Run migrations on app database
-        run: npx tsx -e "import { runMigrations } from './src/server/db/migrate.js'; runMigrations().then((m) => { console.log('Applied:', m); process.exit(0); }).catch((e) => { console.error(e); process.exit(1); });"
+        run: npm run migrate
 
       - name: Run all Stage 1 unit and database tests (fail if any DB test is skipped)
         run: |
