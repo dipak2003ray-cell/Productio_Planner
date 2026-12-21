@@ -146,21 +146,46 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
 - **Test-only dataset loader:** `/tests/helpers/loadTestDataset.ts` loads `/docs/05_Production_Planner_Test_Dataset.xlsx` via `exceljs` and feeds `baseDate`, shifts, breaks, holidays, and downtime explicitly as inputs. Never imported from `src/`.
 
 ### Verification Results
-- **`tests/stage2.engine.test.ts`**: **33 passed, 0 failed, 0 skipped** (all 28 Class A tests ported verbatim from `08_planner_tests.py` preserving names and expected values, plus `TRACE` completeness for T01–T90, validator zero-issues check, `retreat(advance(s, d), d) === s` property test, non-hardcoded custom Wednesday calendar/shift/holiday/exception test, OVERLAP/D30 test, DBR Passes 0–5 / D41 reverse drum order test, and deterministic local search test).
+- **`tests/stage2.engine.test.ts`**: **38 passed, 0 failed, 0 skipped** (all 28 Class A tests ported verbatim from `08_planner_tests.py` preserving names and expected values, plus `TRACE` completeness for T01–T90, 6 Stage 2 engine completion tests, and 5 Stage 2 audit verification tests for full-JSON determinism and non-dataset rule proofs).
 - **`tests/stage1.unit.test.ts`**: **23 passed, 0 failed, 0 skipped**.
-- **Combined local run:** **56 passed, 0 failed, 0 skipped** across 11 suites.
-- **CI workflow (`.github/workflows/stage1-ci.yml`)**: Extended to run `tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts` and fail if `# skipped != 0` or `# SKIP` appears.
+- **Combined local run:** **61 passed, 0 failed, 0 skipped** across 12 suites.
+- **`compile_applet` (`vite build`) & `lint_applet` (`tsc --noEmit`)**: Both succeeded with 0 errors.
+- **CI workflow (`.github/workflows/stage1-ci.yml`)**: Runs `tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts` with `REQUIRE_DB_TESTS: "1"` and fails if `# skipped != 0` or `# SKIP` appears.
 - **`package.json`**: Added `"test:stage2": "tsx --test tests/stage2.engine.test.ts"`.
 
-### Comparison with `/docs/03_Test_Findings_and_Prototype_Results.xlsx`
-- **Schedule (all 39 rows):** **0 differences** (machine, start, end, start qty, stretched machine minutes, waiting minutes all identical).
-- **Order results (all 8 lines):** **0 differences** (planned finish, release date D37, predicted despatch day D39 all identical).
-- **Machine load (all 17 machines & 10 groups):** **0 differences** (`BENDING` 98.42% `CONSTRAINT`, `LASER` 86.82% `NEAR-CONSTRAINT`, all others `OK`).
-- **Split suggestions (D34/D74):** **0 differences** (12 total, 2 shown in Workspace: `SO-2612-004-1` op 30 × 3 gain `4346` min and op 40 × 2 gain `2647` min).
-- **Material splits (D36):** **0 differences** (`SO-2612-001-1`: `566, 557, 556, 44`, gain `355` min; `SO-2612-005-L2`: `211, 207, 207, 43`, gain `264` min).
-- **Powder coat PC-01 sequence (D32/T74):** **0 differences** (`RAL 9005: 30`, `RAL 7035: 30`, `RAL 9005: 30`, `RAL 9005: 0`, `RAL 9005: 0`).
-- **Scenarios:** Base (`Mon 28-Dec 11:27`, sum early `92.03`), OEE off (`Thu 24-Dec 10:18`, `99.52`), Committed load sensitivity (`Fri 12-Feb 13:27`, `SO-2612-004-1` `43.56d` late, `69.16`), Sets=50 (`Thu 24-Dec 14:37`, `95.90`), Split op30×3 (`Thu 24-Dec 11:01`, `96.05`), Material split roof (`Mon 28-Dec 11:27`, `101.66`), Rope gate D75 (`Sat 02-Jan 13:08`, `58.26`) — **all match** (note: `formatMinute` was changed from `Math.round` to `Math.floor` so `15277.5714` formats as `14:37` matching Python `strftime`, removing an initial 1-minute display discrepancy).
-- **Waiting penalty (D42):** `0.0 h / 0` — **0 differences**.
+### Comparison with `/docs/03_Test_Findings_and_Prototype_Results.xlsx` (Re-verified After Audit Fixes)
+- **Schedule (all 39 rows):** **0 differences** (machine, start, end, stretched machine minutes).
+- **Order results (all 8 lines):** **0 differences** (planned finish, late days).
+- **Machine load (all 17 machines):** **0 differences** (`LSR-01` 20270 min avail / 4132 min booked, `PB-01` 11350 min avail, etc.; note file 05 `Group_Load` sheet does not subtract downtime, whereas both file 03 `Machine load` and our engine do).
+- **Split suggestions (D34/D74):** **0 differences** (12 total, 2 `shownInWorkspace`).
+- **Material splits (D36):** **0 differences** (2 material splits).
+- **Powder coat PC-01 sequence (D32/T74):** **0 differences** (setups `[30, 30, 30, 0, 0]`).
+- **Scenarios:** Base (`Mon 28-Dec 11:27`), `DUE_DATE` (`Mon 28-Dec 11:27`), OEE off (`Thu 24-Dec 10:18`), Sets=50 (`SMC-CT-100C|30` → op 40 end `Thu 24-Dec 14:37`) — **0 differences** (`formatMinute` uses `Math.floor` to match Python `strftime`).
+- **Waiting penalty (D42):** `0.0 h / 0` on `BENDING` — **0 differences**.
+- **Validation issues on base run:** `0`.
+
+### Stage 2 Audit Fixes Applied
+- `src/engine/types.ts`, `src/engine/index.ts`, `src/engine/model.ts`, `src/engine/scheduler.ts`:
+  - **R4:** Filter & validate `machine.status === 'Available'` via pure per-call `statusMap`.
+  - **R5:** Validate `m.group === step.group` and `step.eligibleMachines.includes(machineId)` in `validatePlan()`.
+  - **R9/R10:** Support `options.fixedOps` (`frozen` / `running` / `paused` / `completed` / `locked`) pinned onto machines & crew pools before scheduling and validated.
+  - **R12:** Apply `leadTimeBufferMin` to effective finish in `summarize()`.
+  - **R14:** Full 5-level sort (`orderPriority`, `dueDay`, customer `priority` A/B/C, `confirmedAtMin`, `orderLine`) when `orderPriority` is supplied; prototype 3-level fallback when omitted.
+  - **R16:** Count `machineChanges` as consecutive operations of one batch in the same machine group switching machines.
+  - **R18:** Enforce `options.nowMin` floor on unfixed ops and validate.
+  - **R24:** Honour all 3 `constraintPriorityRule` values (`'Due date'`, `'Customer priority'`, `'Throughput per constraint hour'`) in `planWithDbr()` Pass 1 when load `>= 100%`.
+  - **R1d:** Use `Qout = Qin * yieldPct` for `OVERLAP After percent` and validate `End of each shift` `minEnd` symmetrically.
+  - **Finite horizon overflow fix (caught by non-dataset overloaded test):** Added `Number.isFinite` guards in `SkillPools.check()`, `summarize()`, and `ropeGates()` (clamping `finDay` to `horizonDays`) to prevent infinite loops when demand exceeds `horizonDays`.
+  - **Run labels:** Tagged `planRun.label` as `'dbr'` in `planWithDbr()` and `'local_search'` in `runLocalSearch()`.
+
+### Stage 2 Audit — Rule Status Summary (R1a–R32)
+- **Working in `src/engine/`:** `R1a`, `R1b`, `R1c`, `R1d`, `R1e`, `R1f`, `R2`, `R3`, `R4`, `R5`, `R6`, `R7` (Pool mode), `R8` (engine `matReady`), `R9`, `R10`, `R11`, `R12`, `R13` (calendar-min approx matching prototype), `R14`, `R16`, `R18`, `R19`, `R20`, `R21a/c/d`, `R22`, `R23`, `R24`, `R25`, `R26`, `R31`, `R32`.
+- **Partial / Stage 2 Scope Boundaries:**
+  - `R7` Named mode (individual shifts/leave/min_skill_level): Stage 5.
+  - `R8` full time-phased `needed_by` table/queue UI: Stage 5.
+  - `R13` working-hours + Short/understaffed/Red-zone integration: Stages 3–5.
+  - `R21b` separate op-level crew pass: currently drum jobs book crew before non-drum jobs.
+- **Missing / Later Stages or Overrides:** `R15` (Stage 3), `R17` (Stages 3–6), `R27–R30` (Stage 4), `CP-SAT` (not built; `solver_enabled = false` override).
 
 ### Spec / Test Discrepancies Flagged (No Expected Values Changed)
 - **T03 (`08_planner_tests.py`):** Expected value is **Tuesday 10:00** (120 min Mon + 120 min Tue = 240 min), whereas spec v1.3 prose had a typo saying `09:00`. Kept `08_planner_tests.py` expected value `Tuesday 10:00`.

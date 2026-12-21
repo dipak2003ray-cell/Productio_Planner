@@ -82,7 +82,7 @@ export class SkillPools {
     if (n <= 0) return { ok: true, blockerEnd: null };
     const existing = this.res.get(skill) ?? [];
     for (const [a, b] of segs) {
-      if (b <= a) continue;
+      if (b <= a || !Number.isFinite(a) || !Number.isFinite(b)) continue;
       const pts = new Set<number>([a, b]);
       for (const r of existing) {
         if (r.start < b && r.end > a) {

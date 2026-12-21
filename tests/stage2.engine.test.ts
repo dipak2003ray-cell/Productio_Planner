@@ -14,6 +14,7 @@ import {
   suggestSplits,
   summarize,
   topoSort,
+  validatePlan,
   validateShiftBreaks,
   visibleSplitSuggestions,
 } from '../src/engine/index.js';
@@ -698,5 +699,281 @@ describe('Stage 2 engine completions (non-hardcoded calendars, links, DBR, local
     assert.deepEqual(r1.bestJobOrder, r2.bestJobOrder);
     assert.deepEqual(r1.summaries, r2.summaries);
     assert.deepEqual(r1.validationIssues, []);
+    assert.equal(r1.planRun.label, 'local_search');
+  });
+});
+
+describe('Stage 2 audit verification (determinism & non-dataset rules)', () => {
+  function makeMiniInput(overrides: Partial<ScheduleInput> = {}): ScheduleInput {
+    return {
+      calendar: {
+        baseDate: '2027-03-01', // Monday (independent of test dataset)
+        horizonDays: 14,
+        shifts: [{ code: 'SHIFT1', startMin: 360, endMin: 840, breaks: [], weekdays: [0, 1, 2, 3, 4] }],
+        holidays: [],
+        downtime: [],
+      },
+      settings: {
+        operatorMode: 'Pool',
+        setupByFamilyGroups: [],
+        minSplitLotQty: 10,
+        splitMinGainMin: 30,
+        splitShowGainMin: 60,
+        releaseLeadWorkingDays: 1,
+        campaignWindowDays: 0,
+        despatchPrepDays: 0,
+        planningHorizonDays: 14,
+        snapMinutes: 1,
+        solverTickMin: 15,
+        wWaitConstraint: 10,
+        wWait: 1,
+        constraintLoadThresholdPct: 100,
+        nearConstraintLoadPct: 80,
+        constraintBufferHours: 0,
+        shippingBufferHours: 0,
+        assemblyBufferHours: 0,
+        materialBufferHours: 0,
+        frozenWindowHours: 0,
+        atRiskBufferHours: 4,
+        capitalCostRatePct: 10,
+        solverEnabled: false,
+        wMachineChange: 10,
+        constraintPriorityRule: 'Due date',
+      },
+      machines: [
+        { id: 'Z-1', group: 'MILL', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+        { id: 'Z-2', group: 'MILL', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+      ],
+      skills: [{ skill: 'TECH', capacityByShift: { SHIFT1: 2 } }],
+      routing: [
+        {
+          productId: 'WIDGET',
+          opNo: 10,
+          name: 'Rough Mill',
+          group: 'MILL',
+          eligibleMachines: ['Z-1', 'Z-2'],
+          setupMin: 0,
+          repeatSetupMin: 0,
+          runMinPerUnit: 2,
+          yieldPct: 1,
+          predecessors: [],
+          relation: 'Start',
+        },
+        {
+          productId: 'WIDGET',
+          opNo: 20,
+          name: 'Finish Mill',
+          group: 'MILL',
+          eligibleMachines: ['Z-1', 'Z-2'],
+          setupMin: 0,
+          repeatSetupMin: 0,
+          runMinPerUnit: 1,
+          yieldPct: 1,
+          predecessors: [10],
+          relation: 'FS',
+        },
+      ],
+      crew: [
+        { productId: 'WIDGET', opNo: 10, skill: 'TECH', role: 'Operator', count: 1 },
+        { productId: 'WIDGET', opNo: 20, skill: 'TECH', role: 'Operator', count: 1 },
+      ],
+      bom: [],
+      stock: [],
+      committedLoad: [],
+      orders: [
+        { orderLine: 'W-1', orderId: 'W-1', customer: 'Acme', productId: 'WIDGET', qty: 30, dueDay: 3, priority: 'B' },
+      ],
+      ...overrides,
+    };
+  }
+
+  it('produces identical full JSON across two independent plan() and planWithDbr() runs', async () => {
+    const { input } = await getCtx();
+    const p1 = plan(input);
+    const p2 = plan(input);
+    assert.equal(JSON.stringify(p1), JSON.stringify(p2));
+
+    const d1 = planWithDbr(input);
+    const d2 = planWithDbr(input);
+    assert.equal(d1.planRun.label, 'dbr');
+    assert.equal(JSON.stringify(d1), JSON.stringify(d2));
+  });
+
+  it('skips non-Available machines (R4), enforces nowMin (R18), pins fixedOps (R9/R10), and applies leadTimeBufferMin (R12)', () => {
+    const input = makeMiniInput({
+      machines: [
+        { id: 'Z-1', group: 'MILL', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Under maintenance' },
+        { id: 'Z-2', group: 'MILL', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+      ],
+      orders: [
+        { orderLine: 'W-1', orderId: 'W-1', customer: 'Acme', productId: 'WIDGET', qty: 30, dueDay: 0, priority: 'A', leadTimeBufferMin: 120 },
+        { orderLine: 'W-2', orderId: 'W-2', customer: 'Beta', productId: 'WIDGET', qty: 30, dueDay: 2, priority: 'A' },
+      ],
+    });
+
+    const fixedOps = [
+      { jobId: 'W-2', opNo: 10, machineId: 'Z-2', start: 420, end: 480, reason: 'locked' as const },
+    ];
+    const res = plan(input, { nowMin: 400, fixedOps });
+    assert.deepEqual(res.validationIssues, []);
+
+    const w2op10 = res.jobs.find((j) => j.id === 'W-2')!.ops[10];
+    assert.equal(w2op10.start, 420);
+    assert.equal(w2op10.end, 480);
+    assert.deepEqual(w2op10.machineIds, ['Z-2']);
+
+    const w1op10 = res.jobs.find((j) => j.id === 'W-1')!.ops[10];
+    assert.deepEqual(w1op10.machineIds, ['Z-2']); // R4: Z-1 skipped
+    assert.ok(w1op10.start! >= 400); // R18: respects nowMin
+    // W-1 cannot overlap pinned W-2 op10 [420, 480] on Z-2 (needs 60 min -> starts >= 480)
+    assert.ok(w1op10.start! >= 480);
+
+    // R12: leadTimeBufferMin shifts effective finish forward in lateDays calculation
+    const resNoBuf = plan(
+      makeMiniInput({
+        orders: [{ orderLine: 'W-1', orderId: 'W-1', customer: 'Acme', productId: 'WIDGET', qty: 30, dueDay: 0, priority: 'A' }],
+      }),
+      { nowMin: 1400 },
+    );
+    const resWithBuf = plan(
+      makeMiniInput({
+        orders: [{ orderLine: 'W-1', orderId: 'W-1', customer: 'Acme', productId: 'WIDGET', qty: 30, dueDay: 0, priority: 'A', leadTimeBufferMin: 120 }],
+      }),
+      { nowMin: 1400 },
+    );
+    assert.ok(resWithBuf.summaries[0].lateDays > resNoBuf.summaries[0].lateDays);
+    const lateDiffMin = (resWithBuf.summaries[0].lateDays - resNoBuf.summaries[0].lateDays) * 1440;
+    assert.ok(Math.abs(lateDiffMin - 120) < 20, `Expected ~120 min late diff, got ${lateDiffMin}`);
+  });
+
+  it('uses full 5-level R14 sort when orderPriority is supplied and counts R16 consecutive same-group machine changes', () => {
+    const input = makeMiniInput({
+      orders: [
+        { orderLine: 'L-LOW', orderId: 'L-LOW', customer: 'A', productId: 'WIDGET', qty: 10, dueDay: 1, priority: 'A', orderPriority: 'Low', confirmedAtMin: 1 },
+        { orderLine: 'L-URG', orderId: 'L-URG', customer: 'C', productId: 'WIDGET', qty: 10, dueDay: 5, priority: 'C', orderPriority: 'Urgent', confirmedAtMin: 99 },
+        { orderLine: 'L-N-LATE', orderId: 'L-N-LATE', customer: 'A', productId: 'WIDGET', qty: 10, dueDay: 3, priority: 'A', orderPriority: 'Normal', confirmedAtMin: 50 },
+        { orderLine: 'L-N-EARLY', orderId: 'L-N-EARLY', customer: 'A', productId: 'WIDGET', qty: 10, dueDay: 3, priority: 'A', orderPriority: 'Normal', confirmedAtMin: 10 },
+      ],
+    });
+    const res = plan(input);
+    assert.deepEqual(res.jobs.map((j) => j.id), ['L-URG', 'L-N-EARLY', 'L-N-LATE', 'L-LOW']);
+
+    // R16: same machine across consecutive ops -> 0 changes; different machine -> 1 change
+    const sameM = plan(makeMiniInput(), { machineOverride: { 'W-1|10': 'Z-1', 'W-1|20': 'Z-1' } });
+    const diffM = plan(makeMiniInput(), { machineOverride: { 'W-1|10': 'Z-1', 'W-1|20': 'Z-2' } });
+    assert.equal(sameM.objective.machineChanges, 0);
+    assert.equal(diffM.objective.machineChanges, 1);
+  });
+
+  it('honours all 3 R24 constraintPriorityRule options when constraint load >= 100%', () => {
+    const makeOverloaded = (rule: 'Due date' | 'Customer priority' | 'Throughput per constraint hour') =>
+      makeMiniInput({
+        calendar: {
+          baseDate: '2027-03-01',
+          horizonDays: 2, // 2 days * 480 min = 960 min capacity
+          shifts: [{ code: 'SHIFT1', startMin: 360, endMin: 840, breaks: [], weekdays: [0, 1, 2, 3, 4] }],
+          holidays: [],
+          downtime: [],
+        },
+        settings: {
+          ...makeMiniInput().settings,
+          constraintPriorityRule: rule,
+        },
+        machines: [{ id: 'Z-1', group: 'MILL', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' }],
+        orders: [
+          { orderLine: 'J-DUE', orderId: 'J-DUE', customer: 'C', productId: 'WIDGET', qty: 150, dueDay: 1, priority: 'C', unitPrice: 1 },
+          { orderLine: 'J-CUST', orderId: 'J-CUST', customer: 'A', productId: 'WIDGET', qty: 150, dueDay: 5, priority: 'A', unitPrice: 1 },
+          { orderLine: 'J-THRU', orderId: 'J-THRU', customer: 'B', productId: 'WIDGET', qty: 150, dueDay: 3, priority: 'B', unitPrice: 100 },
+        ],
+      });
+
+    const dDue = planWithDbr(makeOverloaded('Due date'));
+    const dCust = planWithDbr(makeOverloaded('Customer priority'));
+    const dThru = planWithDbr(makeOverloaded('Throughput per constraint hour'));
+
+    assert.equal(dDue.drumOrder[0], 'J-DUE');
+    assert.equal(dCust.drumOrder[0], 'J-CUST');
+    assert.equal(dThru.drumOrder[0], 'J-THRU');
+  });
+
+  it('uses Qout = Qin * yieldPct for OVERLAP After percent and flags tampered R1d/R5/R18/R25 violations', () => {
+    const ovInput = makeMiniInput({
+      machines: [
+        { id: 'A-1', group: 'PREP', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+        { id: 'B-1', group: 'PACK', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+      ],
+      routing: [
+        {
+          productId: 'WIDGET',
+          opNo: 10,
+          name: 'Prep',
+          group: 'PREP',
+          eligibleMachines: ['A-1'],
+          setupMin: 0,
+          repeatSetupMin: 0,
+          runMinPerUnit: 2,
+          yieldPct: 0.8,
+          predecessors: [],
+          relation: 'Start',
+        },
+        {
+          productId: 'WIDGET',
+          opNo: 20,
+          name: 'Pack',
+          group: 'PACK',
+          eligibleMachines: ['B-1'],
+          setupMin: 0,
+          repeatSetupMin: 0,
+          runMinPerUnit: 1,
+          yieldPct: 1,
+          predecessors: [10],
+          relation: 'OVERLAP',
+          links: [{ predecessorOp: 10, relation: 'OVERLAP', overlapRule: 'After percent', transferPct: 25 }],
+        },
+      ],
+      orders: [{ orderLine: 'W-1', orderId: 'W-1', customer: 'Acme', productId: 'WIDGET', qty: 100, dueDay: 3, priority: 'A' }],
+    });
+
+    const res = plan(ovInput);
+    assert.deepEqual(res.validationIssues, []);
+    // yieldPct 0.8 -> Qin = ceil(100 / 0.8) = 125 -> op10 runs 250 min (360 -> 610).
+    // Qout = 125 * 0.8 = 100; 25% of Qout = 25 units -> op20 start >= 360 + 25*2 = 410; tail = 25*1 = 25 -> op20 end = 635
+    assert.equal(res.jobs[0].ops[10].end, 610);
+    assert.equal(res.jobs[0].ops[20].end, 635);
+
+    // Tamper op20 to violate R1d and R25 and R18, check validator flags them.
+    const calMap = {
+      'A-1': new MachineCalendar(ovInput.machines[0], ovInput.calendar),
+      'B-1': new MachineCalendar(ovInput.machines[1], ovInput.calendar),
+    };
+    const tampered = structuredClone(res.jobs);
+    tampered[0].ops[20].start = 360;
+    tampered[0].ops[20].end = 460;
+    tampered[0].ops[20].parts = null;
+    const issues = validatePlan(ovInput, calMap, tampered, { 'W-1': 500 }, 400);
+    const rules = new Set(issues.map((i) => i.rule));
+    assert.ok(rules.has('R1d'), 'Expected R1d violation');
+    assert.ok(rules.has('R18'), 'Expected R18 violation');
+    assert.ok(rules.has('R25'), 'Expected R25 violation');
+
+    // R5 group mismatch check
+    const badGroupInput = makeMiniInput({
+      machines: [
+        { id: 'Z-1', group: 'WRONG', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+        { id: 'Z-2', group: 'MILL', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+      ],
+    });
+    const bgRes = plan(badGroupInput);
+    assert.deepEqual(bgRes.jobs[0].ops[10].machineIds, ['Z-2']);
+    const bgTampered = structuredClone(bgRes.jobs);
+    bgTampered[0].ops[10].machineIds = ['Z-1'];
+    bgTampered[0].ops[10].cands = bgTampered[0].ops[10].cands.map((c) => ({ ...c, machineId: 'Z-1' }));
+    bgTampered[0].ops[10].parts = null;
+    const bgCalMap = {
+      'Z-1': new MachineCalendar(badGroupInput.machines[0], badGroupInput.calendar),
+      'Z-2': new MachineCalendar(badGroupInput.machines[1], badGroupInput.calendar),
+    };
+    const bgIssues = validatePlan(badGroupInput, bgCalMap, bgTampered);
+    assert.ok(bgIssues.some((i) => i.rule === 'R5'), 'Expected R5 group mismatch violation');
   });
 });

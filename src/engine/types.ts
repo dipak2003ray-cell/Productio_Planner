@@ -6,6 +6,15 @@ export type LagBasis = 'Working' | 'Elapsed';
 
 export type PriorityCode = 'A' | 'B' | 'C';
 
+export type OrderPriorityLevel = 'Urgent' | 'High' | 'Normal' | 'Low';
+
+export type MachineStatus = 'Available' | 'Under maintenance' | 'Retired';
+
+export type ConstraintPriorityRule =
+  | 'Due date'
+  | 'Throughput per constraint hour'
+  | 'Customer priority';
+
 export type SchedulingRule = 'R14' | 'DUE_DATE';
 
 export type CalendarExceptionType = 'Extra time' | 'Closed';
@@ -81,6 +90,8 @@ export interface MachineInput {
   speedFactor: number;
   /** Information-only skill column (ignored by scheduler, D23). */
   infoSkill?: string | null;
+  /** R4: Machine status; defaults to 'Available'. Only Available machines are scheduled. */
+  status?: MachineStatus;
 }
 
 export interface SkillPoolInput {
@@ -172,6 +183,12 @@ export interface OrderLineInput {
   releaseDay?: number;
   /** Optional net selling price per good unit (for R24 throughput priority). */
   unitPrice?: number | null;
+  /** Optional R14 order priority (Urgent, High, Normal, Low). */
+  orderPriority?: OrderPriorityLevel;
+  /** Optional R14 confirmation timestamp (minutes from baseDate 00:00). */
+  confirmedAtMin?: number;
+  /** Optional R12 item lead-time buffer (minutes added to last op end for late check). */
+  leadTimeBufferMin?: number;
   /** Optional remark / note. */
   remark?: string;
 }
@@ -211,6 +228,8 @@ export interface SchedulerSettings {
   wMakespanHour?: number;
   /** Optional decimal rounding overrides per product or UOM (e.g. 3 decimals for kg/m/sqm/ltr). */
   qtyPrecisionByProduct?: Record<string, number>;
+  /** R24: Ordering rule when constraint load >= 100% (default 'Due date'). */
+  constraintPriorityRule?: ConstraintPriorityRule;
 }
 
 export interface ScheduleInput {
@@ -253,6 +272,23 @@ export interface PlanOptions {
   backwardTargets?: Record<string, number>;
   /** Optional per-job-op min start time (used for assembly buffer in DBR pass 3). */
   opNotBefore?: Record<string, number>;
+  /** Optional R18 current time (minutes from baseDate 00:00); operations cannot start earlier. */
+  nowMin?: number;
+  /** Optional R9/R10 fixed (frozen, locked, running, completed) operations pinned before scheduling. */
+  fixedOps?: FixedOperation[];
+}
+
+export interface FixedOperation {
+  jobId: string;
+  opNo: number;
+  machineId: string;
+  start: number;
+  end: number;
+  setup?: number;
+  qty?: number;
+  locked?: boolean;
+  frozen?: boolean;
+  status?: 'Scheduled' | 'Running' | 'Paused' | 'Completed';
 }
 
 export type Segment = [number, number];
@@ -301,6 +337,9 @@ export interface BuiltJob {
   priority: PriorityCode;
   releaseDay: number;
   unitPrice: number | null;
+  orderPriority?: OrderPriorityLevel;
+  confirmedAtMin?: number;
+  leadTimeBufferMin?: number;
   steps: Record<number, BuiltStep>;
   ops: Record<number, ScheduledOp>;
   notBefore: number;

@@ -17,12 +17,15 @@ import type {
   BuiltJob,
   BuiltStep,
   DbrPlanResult,
+  FixedOperation,
   JobSummary,
   LocalSearchResult,
   MachineStateSnapshot,
+  MachineStatus,
   MaterialShortageInfo,
   ObjectiveBreakdown,
   OpPlacementPart,
+  OrderPriorityLevel,
   PlanOptions,
   PlanResult,
   PriorityCode,
@@ -36,6 +39,12 @@ import type {
 
 const EPS = 1e-9;
 const PRIORITY_RANK: Record<PriorityCode, number> = { A: 0, B: 1, C: 2 };
+const ORDER_PRIORITY_RANK: Record<OrderPriorityLevel, number> = {
+  Urgent: 0,
+  High: 1,
+  Normal: 2,
+  Low: 3,
+};
 
 export function jobFinish(job: BuiltJob): number | null {
   let maxEnd: number | null = null;
@@ -110,17 +119,18 @@ export function summarize(
     .map((j) => {
       const fin = jobFinish(j);
       const dueEnd = j.dueDay * 1440 + 1439;
-      const late = fin !== null && fin > dueEnd ? (fin - dueEnd) / 1440 : 0;
+      const effFin = fin !== null && Number.isFinite(fin) ? fin + (j.leadTimeBufferMin ?? 0) : fin;
+      const late = effFin !== null && Number.isFinite(effFin) && effFin > dueEnd ? (effFin - dueEnd) / 1440 : 0;
       const first = jobFirstStart(j);
       let release: number | null = null;
-      if (first !== null) {
+      if (first !== null && Number.isFinite(first.start)) {
         const fm = machines[first.machineId];
         const d = Math.floor(first.start / 1440);
         const rd = fm.dayBack(d, lead);
         release = rd < d ? Math.max(0, rd * 1440 + (first.start % 1440)) : first.start;
       }
       let despatchDay: number | null = null;
-      if (fin !== null) {
+      if (fin !== null && Number.isFinite(fin)) {
         const placedOps = Object.values(j.ops).filter((o) => o.end !== null && o.machineIds.length > 0);
         let lastOp = placedOps[0];
         for (const o of placedOps) {
@@ -261,9 +271,10 @@ function computeLinkConstraints(
           extraLag: 0,
         });
       } else {
+        const qOut = P.qty * ps.yieldPct;
         const transferQty =
           rule === 'After percent'
-            ? Math.ceil(((P.qty * (lk.transferPct ?? 0)) / 100) - EPS)
+            ? Math.ceil(((qOut * (lk.transferPct ?? 0)) / 100) - EPS)
             : (lk.transferBatch ?? step.transferBatch ?? 0);
         const tStart = pm.advance(prodStartP, P.setupEff + transferQty * unitP);
         earliest = Math.max(earliest, addLag(pm, tStart, lagMin, lagBasis));
@@ -301,6 +312,7 @@ function placeOnMachines(
   earliest: number,
   finConstraints: FinishConstraint[],
   machines: Record<string, MachineCalendar>,
+  machineStatus: Map<string, MachineStatus>,
   pools: SkillPools,
   famGroups: Set<string>,
   exclude: Set<string>,
@@ -315,8 +327,13 @@ function placeOnMachines(
   for (let pref = 0; pref < eligOrder.length; pref++) {
     const mid = eligOrder[pref];
     if (exclude.has(mid)) continue;
+    // R4: Only machines with status Available are scheduled.
+    const st = machineStatus.get(mid);
+    if (st && st !== 'Available') continue;
     const m = machines[mid];
     if (!m) continue;
+    // R5: Machine must belong to step's Machine Group.
+    if (m.group !== step.group) continue;
     let t0 = m.nextWork(earliest);
     const unit = step.runMinPerUnit / m.speedFactor / m.oee;
 
@@ -445,14 +462,79 @@ export function plan(input: ScheduleInput, options: PlanOptions = {}): PlanResul
     }
   }
 
+  // R4 machine status map (pure, per-call).
+  const machineStatus = new Map<string, MachineStatus>(
+    input.machines.map((m) => [m.id, m.status ?? 'Available']),
+  );
+
   const jobs = buildJobs(input, options.matSplits, options.sets);
-  if (options.notBefore) {
-    for (const j of jobs) {
-      if (j.id in options.notBefore) j.notBefore = options.notBefore[j.id];
+  const nowFloor = options.nowMin ?? 0;
+  for (const j of jobs) {
+    const nb = options.notBefore?.[j.id] ?? 0;
+    j.notBefore = Math.max(nowFloor, nb);
+  }
+
+  // R9/R10: Pin fixed (frozen, locked, running, completed) operations before scheduling.
+  const fixedKeySet = new Set<string>();
+  if (options.fixedOps && options.fixedOps.length > 0) {
+    const jobById = new Map(jobs.map((j) => [j.id, j]));
+    for (const fx of options.fixedOps) {
+      const j = jobById.get(fx.jobId);
+      const m = machines[fx.machineId];
+      if (!j || !m || !j.steps[fx.opNo]) continue;
+      const step = j.steps[fx.opNo];
+      const segs = m.workingSegmentsIn(fx.start, fx.end);
+      const qty = fx.qty ?? step.startQty;
+      const setup = fx.setup ?? step.setupMin;
+      const minutes = m.workingMinutes(fx.start, fx.end);
+      const part: OpPlacementPart = {
+        machineId: fx.machineId,
+        prefIndex: Math.max(0, step.eligibleMachines.indexOf(fx.machineId)),
+        start: fx.start,
+        end: fx.end,
+        setup,
+        setupEff: setup / m.speedFactor / m.oee,
+        minutes,
+        segs,
+        qty,
+        block: minutes,
+        wait: 0,
+        prodStart: fx.start,
+      };
+      m.book.push({
+        start: fx.start,
+        end: fx.end,
+        jobId: fx.jobId,
+        opNo: fx.opNo,
+        productId: j.productId,
+        family: step.family,
+      });
+      for (const [sk, n] of Object.entries(step.crew)) {
+        for (const [a, b] of segs) pools.add(sk, a, b, n);
+      }
+      j.ops[fx.opNo] = {
+        machine: fx.machineId,
+        machineIds: [fx.machineId],
+        start: fx.start,
+        end: fx.end,
+        setupEff: part.setupEff,
+        prodStart: fx.start,
+        minutes,
+        setup,
+        wait: 0,
+        block: minutes,
+        parts: null,
+        cands: [part],
+        qty,
+        mat: [],
+        note: fx.locked ? 'LOCKED (R10)' : fx.frozen ? 'FROZEN (R9)' : `FIXED (${fx.status ?? 'Running'})`,
+      };
+      fixedKeySet.add(`${fx.jobId}|${fx.opNo}`);
     }
   }
 
   // Deterministic job ordering.
+  const hasOrderPriority = jobs.some((j) => j.orderPriority !== undefined);
   if (options.jobOrderOverride && options.jobOrderOverride.length > 0) {
     const orderIdx = new Map<string, number>();
     options.jobOrderOverride.forEach((id, i) => orderIdx.set(id, i));
@@ -463,12 +545,26 @@ export function plan(input: ScheduleInput, options: PlanOptions = {}): PlanResul
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
   } else if (rule === 'R14') {
-    jobs.sort(
-      (a, b) =>
-        PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] ||
-        a.dueDay - b.dueDay ||
-        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-    );
+    if (hasOrderPriority) {
+      // Full 5-level R14 (Section 5.4): order priority, due date, customer class, confirmation time, order id.
+      jobs.sort(
+        (a, b) =>
+          ORDER_PRIORITY_RANK[a.orderPriority ?? 'Normal'] -
+            ORDER_PRIORITY_RANK[b.orderPriority ?? 'Normal'] ||
+          a.dueDay - b.dueDay ||
+          PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] ||
+          (a.confirmedAtMin ?? 0) - (b.confirmedAtMin ?? 0) ||
+          (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+      );
+    } else {
+      // Prototype-compatible R14 when orderPriority is omitted (test dataset).
+      jobs.sort(
+        (a, b) =>
+          PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] ||
+          a.dueDay - b.dueDay ||
+          (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+      );
+    }
   } else {
     jobs.sort(
       (a, b) =>
@@ -535,6 +631,7 @@ export function plan(input: ScheduleInput, options: PlanOptions = {}): PlanResul
 
   for (const j of jobs) {
     for (const opNo of topoSort(j.steps)) {
+      if (fixedKeySet.has(`${j.id}|${opNo}`)) continue;
       const s = j.steps[opNo];
       const linkRes = computeLinkConstraints(j, s, machines);
       if (linkRes.blocked) {
@@ -570,6 +667,7 @@ export function plan(input: ScheduleInput, options: PlanOptions = {}): PlanResul
           earliest,
           linkRes.finConstraints,
           machines,
+          machineStatus,
           pools,
           famGroups,
           new Set(),
@@ -592,6 +690,7 @@ export function plan(input: ScheduleInput, options: PlanOptions = {}): PlanResul
             earliest,
             linkRes.finConstraints,
             machines,
+            machineStatus,
             pools,
             famGroups,
             used,
@@ -700,7 +799,7 @@ function assemblePlanResult(
   const summaries = summarize(input, machines, jobs);
   const groupLoads = computeGroupLoad(input, machines, jobs);
   const waitingPenalty = computeWaitingPenalty(input, machines, jobs, groupLoads);
-  const validationIssues = validatePlan(input, machines, jobs, options.notBefore);
+  const validationIssues = validatePlan(input, machines, jobs, options.notBefore, options.nowMin, options.fixedOps);
   const objective = computeObjective(input, machines, jobs, summaries, groupLoads);
   const planRun = buildPlanRun(input, label, {
     oeeOn: options.oeeOn ?? true,
@@ -710,6 +809,7 @@ function assemblePlanResult(
     matSplits: options.matSplits,
     sets: options.sets,
     notBefore: options.notBefore,
+    nowMin: options.nowMin,
     applyCampaignWindow: options.applyCampaignWindow,
   });
 
@@ -770,17 +870,25 @@ export function computeObjective(
   let constraintWaitHours = 0;
 
   for (const j of jobs) {
-    for (const [opNoStr, op] of Object.entries(j.ops)) {
-      const step = j.steps[Number(opNoStr)];
+    const lastMachineByGroup = new Map<string, string>();
+    for (const opNo of topoSort(j.steps)) {
+      const op = j.ops[opNo];
+      if (!op) continue;
+      const step = j.steps[opNo];
       if (op.note === 'NO MATERIAL') shortMaterialOps += 1;
       if (op.note === 'NO SLOT') understaffedOps += 1;
       if (op.end === null || op.machineIds.length === 0) continue;
 
       const parts = op.parts && op.parts.length > 0 ? op.parts : op.cands;
+      const prevMid = lastMachineByGroup.get(step.group);
+      const curMid = parts[0]?.machineId;
+      if (prevMid && curMid && prevMid !== curMid) {
+        // R16: machine change between consecutive operations of one batch in the same machine group.
+        machineChanges += 1;
+      }
+      if (curMid) lastMachineByGroup.set(step.group, curMid);
+
       for (const c of parts) {
-        if (step.eligibleMachines.indexOf(c.machineId) > 0) {
-          machineChanges += 1;
-        }
         const g = machines[c.machineId]?.group;
         const sh = c.setup / 60;
         const wh = c.wait / 60;
@@ -842,16 +950,24 @@ export function computeObjective(
 }
 
 /**
- * Independent validator checking R1a–R1f, R2, R3, R4, R6, R7, R9, R10.
+ * Independent validator checking R1a–R1f, R2, R3, R4, R5, R6, R7, R9, R10, R18, R25.
  */
 export function validatePlan(
   input: ScheduleInput,
   machines: Record<string, MachineCalendar>,
   jobs: BuiltJob[],
   notBefore?: Record<string, number>,
+  nowMin?: number,
+  fixedOps?: FixedOperation[],
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
   const pools = new SkillPools(input.skills, input.calendar.shifts);
+  const statusMap = new Map<string, MachineStatus>(
+    input.machines.map((m) => [m.id, m.status ?? 'Available']),
+  );
+  const fixedMap = new Map<string, FixedOperation>(
+    (fixedOps ?? []).map((f) => [`${f.jobId}|${f.opNo}`, f]),
+  );
   const minLot = input.settings.minSplitLotQty;
 
   // R2: No overlapping bookings on any machine.
@@ -877,10 +993,36 @@ export function validatePlan(
       const step = j.steps[opNo];
       if (op.end === null || op.start === null) continue;
 
-      // R10: Release gate / notBefore respected.
+      const fx = fixedMap.get(`${j.id}|${opNo}`);
+      if (fx) {
+        // R9/R10: Fixed (frozen, locked, running, completed) ops must stay pinned.
+        const ruleCode = fx.locked ? 'R10' : 'R9';
+        if (op.machineIds[0] !== fx.machineId || Math.abs(op.start - fx.start) > EPS || Math.abs(op.end - fx.end) > EPS) {
+          issues.push({
+            rule: ruleCode,
+            jobId: j.id,
+            opNo,
+            machineId: op.machineIds[0],
+            message: `Fixed operation moved from ${fx.machineId} [${fx.start}, ${fx.end}]`,
+          });
+        }
+        continue;
+      }
+
+      // R18: Cannot start before nowMin.
+      if (nowMin !== undefined && op.start < nowMin - EPS) {
+        issues.push({
+          rule: 'R18',
+          jobId: j.id,
+          opNo,
+          message: `Starts at ${op.start} before now ${nowMin}`,
+        });
+      }
+
+      // R25: Rope release gate / notBefore respected.
       if (op.start < nb - EPS) {
         issues.push({
-          rule: 'R10',
+          rule: 'R25',
           jobId: j.id,
           opNo,
           message: `Starts at ${op.start} before release gate ${nb}`,
@@ -888,12 +1030,12 @@ export function validatePlan(
       }
 
       const parts = op.parts && op.parts.length > 0 ? op.parts : op.cands;
-      // R9: Minimum split lot.
+      // R31/D35: Minimum split lot check.
       if (op.parts && op.parts.length > 1) {
         for (const p of op.parts) {
           if (p.qty < minLot) {
             issues.push({
-              rule: 'R9',
+              rule: 'R31',
               jobId: j.id,
               opNo,
               machineId: p.machineId,
@@ -905,14 +1047,25 @@ export function validatePlan(
 
       for (const p of parts) {
         const m = machines[p.machineId];
-        // R4: Machine eligibility.
-        if (!step.eligibleMachines.includes(p.machineId)) {
+        // R4: Machine status must be Available.
+        const mStatus = statusMap.get(p.machineId) ?? 'Available';
+        if (mStatus !== 'Available') {
           issues.push({
             rule: 'R4',
             jobId: j.id,
             opNo,
             machineId: p.machineId,
-            message: `Machine ${p.machineId} not in eligible list`,
+            message: `Machine ${p.machineId} status is ${mStatus}, not Available`,
+          });
+        }
+        // R5: Machine must belong to step's Machine Group (and eligible list).
+        if (m.group !== step.group || !step.eligibleMachines.includes(p.machineId)) {
+          issues.push({
+            rule: 'R5',
+            jobId: j.id,
+            opNo,
+            machineId: p.machineId,
+            message: `Machine ${p.machineId} (group ${m.group}) not valid for step group ${step.group}`,
           });
         }
         // R3: Starts inside working time.
@@ -957,53 +1110,135 @@ export function validatePlan(
         }
       }
 
-      // R1a-R1f: Precedence links.
+      // R1a-R1f: Precedence links (including lagMin/lagBasis, OVERLAP R1d, and release_set_qty D29).
       for (const lk of step.links) {
         const P = j.ops[lk.predecessorOp];
         if (!P || P.end === null || P.start === null) continue;
+        if (P.parts && P.parts.length > 0) {
+          const pm = machines[P.machineIds[0]];
+          const minStart = addLag(pm, P.end, lk.lagMin ?? 0, lk.lagBasis ?? 'Working');
+          if (op.start < minStart - 1e-6) {
+            issues.push({
+              rule: 'R1e',
+              jobId: j.id,
+              opNo,
+              message: `Split pred ${lk.predecessorOp}: starts ${op.start} < ${minStart}`,
+            });
+          }
+          continue;
+        }
+        const pm = machines[P.machineIds[0]];
+        const ps = j.steps[lk.predecessorOp];
+        const sm = machines[op.machineIds[0]];
+        const unitP = ps.runMinPerUnit / pm.speedFactor / pm.oee;
+        const unitS = step.runMinPerUnit / sm.speedFactor / sm.oee;
+        const prodStartP = P.prodStart ?? P.start;
+        const lagMin = lk.lagMin ?? 0;
+        const lagBasis = lk.lagBasis ?? 'Working';
+
         if (lk.relation === 'FS' && !lk.releaseSetQty) {
-          if (op.start < P.end - 1e-6) {
+          const minStart = addLag(pm, P.end, lagMin, lagBasis);
+          if (op.start < minStart - 1e-6) {
             issues.push({
               rule: 'R1a',
               jobId: j.id,
               opNo,
-              message: `FS violated: starts ${op.start} < pred ${lk.predecessorOp} end ${P.end}`,
+              message: `FS violated: starts ${op.start} < pred ${lk.predecessorOp} end+lag ${minStart}`,
             });
           }
         } else if (lk.relation === 'SS') {
-          if (op.start < P.start - 1e-6) {
+          const minStart = addLag(pm, P.start, lagMin, lagBasis);
+          if (op.start < minStart - 1e-6) {
             issues.push({
               rule: 'R1b',
               jobId: j.id,
               opNo,
-              message: `SS violated: starts ${op.start} < pred ${lk.predecessorOp} start ${P.start}`,
+              message: `SS violated: starts ${op.start} < pred ${lk.predecessorOp} start+lag ${minStart}`,
             });
           }
         } else if (lk.relation === 'FF') {
-          if (op.end < P.end - 1e-6) {
+          const ffLag = Math.ceil(Math.max(lagMin, 0) - EPS);
+          const minEnd = lagBasis === 'Elapsed' ? P.end + ffLag : sm.advance(sm.nextWork(P.end), ffLag);
+          if (op.end < minEnd - 1e-6) {
             issues.push({
               rule: 'R1c',
               jobId: j.id,
               opNo,
-              message: `FF violated: ends ${op.end} < pred ${lk.predecessorOp} end ${P.end}`,
+              message: `FF violated: ends ${op.end} < pred ${lk.predecessorOp} end+lag ${minEnd}`,
             });
+          }
+        } else if (lk.relation === 'OVERLAP' || (lk.releaseSetQty && lk.releaseSetQty > 0)) {
+          const rule = lk.releaseSetQty ? 'After units' : (lk.overlapRule ?? 'After units');
+          if (rule === 'End of each shift') {
+            const minStart = addLag(pm, pm.shiftEndAfter(prodStartP), lagMin, lagBasis);
+            const ffLag = Math.ceil(Math.max(lagMin, 0) - EPS);
+            const minEnd = lagBasis === 'Elapsed' ? P.end + ffLag : sm.advance(sm.nextWork(P.end), ffLag);
+            if (op.start < minStart - 1e-6) {
+              issues.push({
+                rule: 'R1d',
+                jobId: j.id,
+                opNo,
+                message: `OVERLAP (per shift) violated: starts ${op.start} < ${minStart}`,
+              });
+            }
+            if (op.end < minEnd - 1e-6) {
+              issues.push({
+                rule: 'R1d',
+                jobId: j.id,
+                opNo,
+                message: `OVERLAP (per shift) end violated: ends ${op.end} < ${minEnd}`,
+              });
+            }
+          } else {
+            const qOut = P.qty * ps.yieldPct;
+            const transferQty = lk.releaseSetQty
+              ? lk.releaseSetQty
+              : rule === 'After percent'
+                ? Math.ceil(((qOut * (lk.transferPct ?? 0)) / 100) - EPS)
+                : (lk.transferBatch ?? step.transferBatch ?? 0);
+            const tStart = pm.advance(prodStartP, P.setupEff + transferQty * unitP);
+            const minStart = addLag(pm, tStart, lagMin, lagBasis);
+            const tail = Math.ceil(transferQty * unitS - EPS);
+            const minEnd = lagBasis === 'Elapsed'
+              ? P.end + tail + lagMin
+              : sm.advance(sm.nextWork(P.end), tail + lagMin);
+            if (op.start < minStart - 1e-6) {
+              issues.push({
+                rule: 'R1d',
+                jobId: j.id,
+                opNo,
+                message: `OVERLAP start violated: starts ${op.start} < ${minStart}`,
+              });
+            }
+            if (op.end < minEnd - 1e-6) {
+              issues.push({
+                rule: 'R1d',
+                jobId: j.id,
+                opNo,
+                message: `OVERLAP end violated: ends ${op.end} < ${minEnd}`,
+              });
+            }
           }
         } else if (lk.relation === 'SS_FF') {
+          const tb = lk.transferBatch ?? step.transferBatch ?? 0;
+          const tStart = pm.advance(prodStartP, P.setupEff + tb * unitP);
+          const minStart = addLag(pm, tStart, lagMin, lagBasis);
           const ffLag = Math.ceil(Math.max(lk.ffLagMin ?? step.ffLagMin ?? 0, 0) - EPS);
-          if (op.start < P.start - 1e-6) {
+          const minEnd = lagBasis === 'Elapsed' ? P.end + ffLag : sm.advance(sm.nextWork(P.end), ffLag);
+          if (op.start < minStart - 1e-6) {
             issues.push({
               rule: 'R1f',
               jobId: j.id,
               opNo,
-              message: `SS_FF start violated: starts ${op.start} < pred ${lk.predecessorOp} start ${P.start}`,
+              message: `SS_FF start violated: starts ${op.start} < ${minStart}`,
             });
           }
-          if (op.end < P.end + ffLag - 1e-6) {
+          if (op.end < minEnd - 1e-6) {
             issues.push({
               rule: 'R1f',
               jobId: j.id,
               opNo,
-              message: `SS_FF finish violated: ends ${op.end} < pred ${lk.predecessorOp} end ${P.end} + ${ffLag}`,
+              message: `SS_FF finish violated: ends ${op.end} < ${minEnd}`,
             });
           }
         }
@@ -1045,13 +1280,13 @@ export function ropeGates(
   for (const j of base.jobs) {
     const fin = jobFinish(j);
     const first = jobFirstStart(j);
-    if (fin === null || first === null) {
+    if (fin === null || first === null || !Number.isFinite(fin) || !Number.isFinite(first.start)) {
       gates[j.id] = 0;
       release[j.id] = 0;
       continue;
     }
     const startDay = Math.floor(first.start / 1440);
-    const finDay = Math.floor(fin / 1440);
+    const finDay = Math.min(Math.floor(fin / 1440), input.calendar.horizonDays);
     let span = 0;
     for (let d = startDay; d <= finDay; d++) {
       if (wd(d)) span += 1;
@@ -1134,6 +1369,7 @@ export function planWithDbr(input: ScheduleInput, options: PlanOptions = {}): Db
     const buffers = computeBufferZones(input, buildMachinesAndPools(input, options.oeeOn ?? true).machines, res.jobs, null, 0);
     return {
       ...res,
+      planRun: { ...res.planRun, label: 'dbr' },
       constraintGroup: null,
       pinned,
       drumOrder: [],
@@ -1146,26 +1382,49 @@ export function planWithDbr(input: ScheduleInput, options: PlanOptions = {}): Db
     };
   }
 
-  // Pass 1: Drum ordering — R24 throughput priority when load >= 100%, else R14.
+  // Pass 1: Drum ordering — R24 constraint_priority_rule when load >= 100%, else R14.
   const isOverloaded = (constraintRow?.ratio ?? 0) >= 1.0;
+  const cRule = input.settings.constraintPriorityRule ?? 'Due date';
+  const hasOrderPriority = base.jobs.some((j) => j.orderPriority !== undefined);
   const drumJobs = base.jobs.filter((j) =>
     Object.values(j.steps).some((s) => s.group === constraintGroup),
   );
   const nonDrumJobs = base.jobs.filter((j) => !drumJobs.includes(j));
 
-  drumJobs.sort((a, b) => {
-    if (isOverloaded) {
-      const ta = throughputMap[a.id];
-      const tb = throughputMap[b.id];
-      if (ta !== null && tb !== null && ta !== tb) return tb - ta;
-      if (ta !== null && tb === null) return -1;
-      if (ta === null && tb !== null) return 1;
+  const tieBreakR14 = (a: BuiltJob, b: BuiltJob): number => {
+    if (hasOrderPriority) {
+      return (
+        ORDER_PRIORITY_RANK[a.orderPriority ?? 'Normal'] -
+          ORDER_PRIORITY_RANK[b.orderPriority ?? 'Normal'] ||
+        a.dueDay - b.dueDay ||
+        PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] ||
+        (a.confirmedAtMin ?? 0) - (b.confirmedAtMin ?? 0) ||
+        (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+      );
     }
     return (
       PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] ||
       a.dueDay - b.dueDay ||
       (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
     );
+  };
+
+  drumJobs.sort((a, b) => {
+    if (isOverloaded) {
+      if (cRule === 'Throughput per constraint hour') {
+        const ta = throughputMap[a.id];
+        const tb = throughputMap[b.id];
+        if (ta !== null && tb !== null && ta !== tb) return tb - ta;
+        if (ta !== null && tb === null) return -1;
+        if (ta === null && tb !== null) return 1;
+      } else if (cRule === 'Due date') {
+        if (a.dueDay !== b.dueDay) return a.dueDay - b.dueDay;
+      } else if (cRule === 'Customer priority') {
+        const pa = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+        if (pa !== 0) return pa;
+      }
+    }
+    return tieBreakR14(a, b);
   });
 
   const drumOrder = drumJobs.map((j) => j.id);
@@ -1312,6 +1571,7 @@ export function planWithDbr(input: ScheduleInput, options: PlanOptions = {}): Db
 
   return {
     ...currentPlan,
+    planRun: { ...currentPlan.planRun, label: 'dbr' },
     constraintGroup,
     pinned,
     drumOrder,
@@ -1433,6 +1693,7 @@ export function runLocalSearch(
 
   return {
     ...bestPlan,
+    planRun: { ...bestPlan.planRun, label: 'local_search' },
     heuristicObjective,
     optimisedObjective: bestObj,
     improved: bestObj < heuristicObjective - 1e-6,
