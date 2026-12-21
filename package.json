@@ -9,7 +9,8 @@
     "start": "tsx server.ts",
     "migrate": "tsx src/server/db/migrate.ts",
     "lint": "tsc --noEmit",
-    "test:stage1": "tsx --test tests/stage1.unit.test.ts"
+    "test:stage1": "tsx --test tests/stage1.unit.test.ts",
+    "test:stage2": "tsx --test tests/stage2.engine.test.ts"
   },
   "dependencies": {
     "@noble/hashes": "^2.5.1",

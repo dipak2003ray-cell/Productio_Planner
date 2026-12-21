@@ -1,6 +1,6 @@
 # Production Planner — Implementation Progress
 
-**Current Stage:** Stage 1 — Foundation (Code Complete; Live DB verification blocked until `DATABASE_URL` and `TEST_DATABASE_URL` are set in Secrets)
+**Current Stage:** Stage 2 — Scheduler Engine (Complete; Stage 1 accepted with invite email deferred by user approval; Stage 3 NOT started)
 
 ---
 
@@ -8,8 +8,8 @@
 
 | Stage | Scope | Status |
 | --- | --- | --- |
-| 1. Foundation | Schema & migrations (4), login & first Admin, 9 roles + RBAC (16), audit log, page frame & visual rules (6, 19), all master screens & Settings (14), blank templates & Go-live import (17.6, 17.7) | **Built (DB execution blocked)** |
-| 2. Engine | Scheduling engine, working calendar math, overlap/SS_FF links, crew/pool checks, constraint detection & buffers, reproducible Plan Runs | Not started |
+| 1. Foundation | Schema & migrations (4), login & first Admin, 9 roles + RBAC (16), audit log, page frame & visual rules (6, 19), all master screens & Settings (14), blank templates & Go-live import (17.6, 17.7) | **Accepted (GitHub Actions passed; invite email deferred by approval)** |
+| 2. Engine | Pure TS scheduling engine, working calendar math, overlap/SS_FF links, setup families, crew pools, splits, DBR & backward placement, determinism, heuristic + local search | **Complete (all 28 Class A + 5 additional engine tests + TRACE pass; Stage 3 not started)** |
 | 3. Orders and planning documents | Sales Orders, Order Lines, Delivery Plans, Hold/Resume/Cancel, Batches, Snapshots at Release | Not started |
 | 4. Planning screens | Machine View, Order View, Schedule Board, Planning Workspace, What-If Scenarios, Saved Views | Not started |
 | 5. Materials, people and constraint control | Material Check, Store Issue Queue, Purchase Follow-up, Leave/Pool Adjustments, Constraint & Buffer dashboard, Alerts A01–A23 | Not started |
@@ -62,12 +62,12 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
 | 18–19 | Alert codes, UI density, 5 MB/macro/rate limits, IST display | Done (Stage 1 rules) | `/src/index.css`, `/src/server/auth/middleware.ts`, `/src/server/import/importer.ts`, `/src/lib/api.ts` |
 | 20–21 | KPIs, reports, cut-over operations | Not started | Planned Stage 7 |
 | 22 | Routing network, templates, V1–V15, step crew | Partial (schema + editor + V1–V15 validator done; snapshots in Stage 3) | `/src/shared/validators.ts`, `/src/pages/MastersPages.tsx` |
-| 23 | Splits | Not started | Planned Stage 2–4 |
-| 24 | Stage-wise BOM (24.1 validator & editor) | Partial (schema + 24.1 editor done; requirement explosion in Stage 3/5) | `/src/shared/validators.ts`, `/src/pages/MastersPages.tsx` |
-| 25–26 | Batches, rope, constraint & buffers | Partial (schema + settings + Calendar Exception table created; logic in Stage 2/5) | `/src/server/db/migrations/001_initial_schema.sql`, `/src/shared/constants.ts` |
+| 23 | Splits | Done (engine R31/R32/D34/D35/D36/D74) | `/src/engine/suggestions.ts` |
+| 24 | Stage-wise BOM (24.1 validator & editor) | Partial (schema + 24.1 editor + D31 yield propagation done; Store Issue UI in Stage 5) | `/src/shared/validators.ts`, `/src/engine/model.ts` |
+| 25–26 | Batches, rope, constraint & buffers | Partial (DBR Passes 0–5, D41, D75 rope, R26 buffers, Calendar Exceptions done; UI in Stage 5) | `/src/engine/scheduler.ts`, `/src/engine/model.ts` |
 | 27 | Departments & Saved Views | Partial (Departments done; Saved Views table created) | `/src/pages/MastersPages.tsx`, `/src/server/db/migrations/001_initial_schema.sql` |
 | 28–30 | Shop floor, costing, extended order flows | Partial (schema tables created) | `/src/server/db/migrations/001_initial_schema.sql` |
-| 31 | Scheduler engine | Not started (`solver_enabled = false` recorded override) | Planned Stage 2 |
+| 31 | Scheduler engine | **Done (Stage 2 pure TS module; `solver_enabled = false`, CP-SAT not built)** | `/src/engine/*.ts` |
 
 ---
 
@@ -128,8 +128,40 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
 | CI & DB Integration Tests | `.github/workflows/stage1-ci.yml` + `tests/stage1.db.test.ts` | **CI Ready / Shell Skipped** | `TEST_DATABASE_URL` is not injected into command shell; CI fails if any test/suite skips |
 
 ### Stage 1 Deferrals & Remaining Blockers
-- **Invite Email Delivery (Pending User Approval):** Deferred until user approves an email provider (SMTP/Resend/etc.) or confirms password-only onboarding for Stage 1.
-- **`DATABASE_URL` & `TEST_DATABASE_URL` in command shell:** Live preview server IS connected (`hasActiveUsers: true`), but Secrets are not exported into the shell. Run the GitHub Actions workflow (`Stage 1 CI`) on GitHub to execute PostgreSQL 16 migrations + `tests/stage1.db.test.ts`.
-- **Stage 2 NOT started** per user instruction.
+- **Invite Email Delivery (Accepted Deferral):** Deferred by user approval until an email provider is chosen.
+- **Stage 1 Accepted:** GitHub Actions CI passed.
 
+---
 
+## Stage 2 — Pure TypeScript Scheduler Engine
+
+### Modules (`/src/engine/`, zero DB/UI/`/docs` imports)
+- `/src/engine/types.ts` — Clean input/output types for dynamic calendars, shifts, breaks, holidays, downtime, exceptions, skills/pools, machines, routing/links/crew, BOM, stock/POs, committed load, orders, settings, Plan Run, suggestions, DBR, local search, and validation.
+- `/src/engine/calendar.ts` — `MachineCalendar` with dynamic shifts, up to 3 breaks, overnight shifts, holidays, downtime, `Extra time`/`Closed` calendar exceptions (26.7), `constraintRunsThroughBreaks` (R21d), `advance`, `retreat`, `nextWork`, `workingMinutes`, `dayBack` (D37), `dayForward` (D39), `validateShiftBreaks` (T66), and `formatMinute` (floor truncation matching Python `strftime`).
+- `/src/engine/pools.ts` — Dynamic `SkillPools` deriving shift boundaries and headcounts strictly from input shift definitions and skills (D24/D25/D26).
+- `/src/engine/model.ts` — `topoSort`, `buildJobs` (full-precision D31 yield chain), `computeGroupLoad` (D21/D49), `computeWaitingPenalty` (D42), `computeBufferZones` (R26), canonical SHA-256 `computeInputHash`, and `buildPlanRun` (D43).
+- `/src/engine/scheduler.ts` — `plan()` (FS, SS, FF, OVERLAP `After units`/`After percent`/`End of each shift`, SS_FF R1f/D28, `release_set_qty` D29, chained overlap packing D30, setup family D32/D33, optional campaign window D38, whole-block crew D26), `summarize()`, `validatePlan()` (R1a–R1f, R2–R4, R6, R7, R9, R10), `computeObjective()` (R16), `ropeGates()` / `ropePlan()` (D75), `planWithDbr()` (Passes 0–5, Pass 2 reverse drum order D41, R24 throughput priority, assembly buffer, max 3 feedback iterations), and deterministic `runLocalSearch()` (swap, insert, and machine re-assignment moves; never worse than heuristic).
+- `/src/engine/suggestions.ts` — `suggestSplits()` (R31/D34/D35), `suggestMaterialSplits()` (R32/D36), and `visibleSplitSuggestions()` (D74, recomputing `atRisk` from input settings).
+- `/src/engine/index.ts` — Public barrel export.
+- **Test-only dataset loader:** `/tests/helpers/loadTestDataset.ts` loads `/docs/05_Production_Planner_Test_Dataset.xlsx` via `exceljs` and feeds `baseDate`, shifts, breaks, holidays, and downtime explicitly as inputs. Never imported from `src/`.
+
+### Verification Results
+- **`tests/stage2.engine.test.ts`**: **33 passed, 0 failed, 0 skipped** (all 28 Class A tests ported verbatim from `08_planner_tests.py` preserving names and expected values, plus `TRACE` completeness for T01–T90, validator zero-issues check, `retreat(advance(s, d), d) === s` property test, non-hardcoded custom Wednesday calendar/shift/holiday/exception test, OVERLAP/D30 test, DBR Passes 0–5 / D41 reverse drum order test, and deterministic local search test).
+- **`tests/stage1.unit.test.ts`**: **23 passed, 0 failed, 0 skipped**.
+- **Combined local run:** **56 passed, 0 failed, 0 skipped** across 11 suites.
+- **CI workflow (`.github/workflows/stage1-ci.yml`)**: Extended to run `tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts` and fail if `# skipped != 0` or `# SKIP` appears.
+- **`package.json`**: Added `"test:stage2": "tsx --test tests/stage2.engine.test.ts"`.
+
+### Comparison with `/docs/03_Test_Findings_and_Prototype_Results.xlsx`
+- **Schedule (all 39 rows):** **0 differences** (machine, start, end, start qty, stretched machine minutes, waiting minutes all identical).
+- **Order results (all 8 lines):** **0 differences** (planned finish, release date D37, predicted despatch day D39 all identical).
+- **Machine load (all 17 machines & 10 groups):** **0 differences** (`BENDING` 98.42% `CONSTRAINT`, `LASER` 86.82% `NEAR-CONSTRAINT`, all others `OK`).
+- **Split suggestions (D34/D74):** **0 differences** (12 total, 2 shown in Workspace: `SO-2612-004-1` op 30 × 3 gain `4346` min and op 40 × 2 gain `2647` min).
+- **Material splits (D36):** **0 differences** (`SO-2612-001-1`: `566, 557, 556, 44`, gain `355` min; `SO-2612-005-L2`: `211, 207, 207, 43`, gain `264` min).
+- **Powder coat PC-01 sequence (D32/T74):** **0 differences** (`RAL 9005: 30`, `RAL 7035: 30`, `RAL 9005: 30`, `RAL 9005: 0`, `RAL 9005: 0`).
+- **Scenarios:** Base (`Mon 28-Dec 11:27`, sum early `92.03`), OEE off (`Thu 24-Dec 10:18`, `99.52`), Committed load sensitivity (`Fri 12-Feb 13:27`, `SO-2612-004-1` `43.56d` late, `69.16`), Sets=50 (`Thu 24-Dec 14:37`, `95.90`), Split op30×3 (`Thu 24-Dec 11:01`, `96.05`), Material split roof (`Mon 28-Dec 11:27`, `101.66`), Rope gate D75 (`Sat 02-Jan 13:08`, `58.26`) — **all match** (note: `formatMinute` was changed from `Math.round` to `Math.floor` so `15277.5714` formats as `14:37` matching Python `strftime`, removing an initial 1-minute display discrepancy).
+- **Waiting penalty (D42):** `0.0 h / 0` — **0 differences**.
+
+### Spec / Test Discrepancies Flagged (No Expected Values Changed)
+- **T03 (`08_planner_tests.py`):** Expected value is **Tuesday 10:00** (120 min Mon + 120 min Tue = 240 min), whereas spec v1.3 prose had a typo saying `09:00`. Kept `08_planner_tests.py` expected value `Tuesday 10:00`.
+- **Section 24.8 vs R32 / T78 (File 03 Finding 19):** Section 24.8 prose says the remainder must be at least as large as the part that can start, whereas R32 / T78 expect `good_final >= min_split_lot_qty` (25) and `rest >= min_split_lot_qty` (`556` and `44`). Engine follows R32 / T78 and prototype; wording remains open for user confirmation.
