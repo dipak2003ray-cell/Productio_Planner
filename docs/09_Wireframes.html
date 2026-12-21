@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Production Planner: clickable wireframes (draft for D60)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#f3f3f3;--sf:#fff;--ln:#bdbdbd;--ink:#222;--mu:#777;--bx:#e4e4e4;--hi:#d0d0d0;--note:#fff3b0;--ac:#3b5bdb}
+@media(prefers-color-scheme:dark){:root{--bg:#1c1c1c;--sf:#262626;--ln:#555;--ink:#eee;--mu:#aaa;--bx:#383838;--hi:#4a4a4a;--note:#5a4e12;--ac:#8fa3ff}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 system-ui,sans-serif}
+header{padding:10px 16px;background:var(--sf);border-bottom:1px solid var(--ln);display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+h1{font-size:15px;margin:0 12px 0 0}
+nav button{border:1px solid var(--ln);background:var(--sf);color:inherit;padding:5px 12px;border-radius:5px;cursor:pointer;font:inherit}
+nav button.on{background:var(--ink);color:var(--bg)}
+.wrap{padding:14px 16px;max-width:1280px;margin:auto}
+.screen{display:none}.screen.on{display:block}
+.frame{background:var(--sf);border:2px solid var(--ln);border-radius:6px;overflow:hidden}
+.bar{display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--ln);background:var(--bx);flex-wrap:wrap}
+.b{border:1px solid var(--ln);background:var(--sf);padding:3px 9px;border-radius:4px;color:var(--ink);font-size:12px}
+.b.pri{background:var(--ink);color:var(--bg)}
+.chip{border:1px solid var(--ln);border-radius:99px;padding:1px 8px;font-size:11px;background:var(--sf)}
+.chip.r{border-color:#c0392b;color:#c0392b}.chip.a{border-color:#b9770e;color:#b9770e}.chip.g{border-color:#1e8449;color:#1e8449}
+.grid{display:grid;gap:0}
+.pane{padding:8px 10px;border-right:1px solid var(--ln)}.pane:last-child{border:0}
+.pane h4{margin:0 0 6px;font-size:12px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em}
+table{width:100%;border-collapse:collapse;font-size:12px}th,td{border-bottom:1px solid var(--ln);padding:4px 6px;text-align:left;white-space:nowrap}th{background:var(--bx);font-weight:600}
+tr.sel td{background:var(--hi)}
+.lane{position:relative;height:30px;border-bottom:1px dashed var(--ln)}
+.blk{position:absolute;top:4px;height:22px;background:var(--hi);border:1px solid var(--ink);border-radius:3px;font-size:11px;padding:2px 4px;overflow:hidden;white-space:nowrap}
+.blk.late{border:2px solid #c0392b}.blk.ghost{background:repeating-linear-gradient(45deg,var(--bx) 0 4px,var(--sf) 4px 8px);border-style:dashed}
+.kpi{border:1px solid var(--ln);padding:5px 9px;border-radius:5px;min-width:110px;background:var(--sf)}.kpi b{display:block;font-size:16px}
+.note{background:var(--note);border:1px solid #c9b300;border-radius:4px;padding:4px 8px;font-size:12px;margin:8px 0}
+.num{display:inline-block;background:var(--ac);color:#fff;border-radius:50%;width:17px;height:17px;text-align:center;font-size:11px;line-height:17px;margin-right:4px}
+ol.legend{margin:8px 0 0;padding-left:18px;color:var(--mu);font-size:12px}ol.legend li{margin:2px 0}
+.phone{width:340px;margin:auto;border:2px solid var(--ln);border-radius:14px;overflow:hidden;background:var(--sf)}
+.card{border:1px solid var(--ln);border-radius:8px;margin:8px;padding:8px}
+.big{display:block;width:100%;padding:12px;margin-top:6px;border:1px solid var(--ink);border-radius:6px;background:var(--bx);font-size:15px;font-weight:600;text-align:center;color:inherit;cursor:pointer}
+.big.pri{background:var(--ink);color:var(--bg)}
+.dlg{display:none;position:fixed;inset:0;background:#0007;align-items:center;justify-content:center;z-index:5}.dlg.on{display:flex}
+.dlg>div{background:var(--sf);border:2px solid var(--ink);border-radius:8px;padding:14px;max-width:460px;width:92%}
+</style></head><body>
+<header><h1>Production Planner: wireframes (draft)</h1>
+<nav id="nav"></nav><span style="color:var(--mu)">Low-fidelity. Section numbers refer to specification v1.3. Click tabs, rows and buttons.</span></header>
+<div class="wrap">
+
+<section class="screen on" id="s-plan"><div class="note"><b>Planning Workspace</b> (Section 30.5 to 30.11). One window to turn confirmed orders into a saved plan, with proposals the planner confirms.</div>
+<div class="frame">
+ <div class="bar"><b>Planning</b><button class="b" data-mode>Machine by machine</button><button class="b">Division-wise</button><button class="b">Order-wise</button><span style="flex:1"></span><span class="chip">Session: Dipak 10:42</span><button class="b" data-dlg="d-save">Save plan</button><button class="b">Undo (28 min left)</button></div>
+ <div class="bar"><span class="chip r">Late</span><span class="chip a">At risk</span><span class="chip">Due this week</span><span class="chip">Urgent</span><span class="chip a">Material shortage</span><span class="chip">Route pending</span><span class="chip">BOM pending</span><span class="chip">Hold ending soon</span><span style="flex:1"></span><button class="b">My filters ▾</button><button class="b">Clear all</button></div>
+ <div class="grid" style="grid-template-columns:230px 1fr 280px">
+  <div class="pane"><h4><span class="num">1</span>Machine queue</h4><table><tr><th>Machine</th><th>Load</th></tr><tr class="sel"><td>LSR-01</td><td>86%</td></tr><tr><td>PB-01</td><td><b>98% ●</b></td></tr><tr><td>PB-02</td><td>91%</td></tr><tr><td>WLD-01</td><td>64%</td></tr></table><p style="color:var(--mu);margin:6px 0 0">● constraint (26.2)</p></div>
+  <div class="pane"><h4><span class="num">2</span>Pools</h4><div class="bar" style="border:0;padding:0 0 6px;background:none"><button class="b pri">In production (14)</button><button class="b">Yet to plan (6)</button><button class="b">Yet to confirm (3)</button></div>
+   <table><tr><th></th><th>Order</th><th>Customer</th><th>Item</th><th>Due</th><th>Flags</th><th>Earliest possible</th></tr>
+   <tr class="sel"><td>☑</td><td>ORD-0042</td><td>ACME</td><td>SMC-CT-100C</td><td>12-Jan</td><td>—</td><td>10-Jan (Welding)</td></tr>
+   <tr><td>☐</td><td>ORD-0043</td><td>BETA</td><td>TR-ROOF-050</td><td>23-Dec</td><td><span class="chip a">Material</span></td><td>—</td></tr>
+   <tr><td>☐</td><td>ORD-0044</td><td>GAMMA</td><td>SILO-WP-150</td><td>08-Jan</td><td><span class="chip">Route pending</span></td><td>—</td></tr></table>
+   <h4 style="margin-top:10px"><span class="num">3</span>Machine canvas: LSR-01</h4>
+   <div class="lane"><div class="blk" style="left:2%;width:18%">042 op10</div><div class="blk" style="left:22%;width:12%">044 op10</div><div class="blk ghost" style="left:38%;width:16%">proposed 043 op10</div><div class="blk late" style="left:62%;width:14%">045 op20</div></div>
+   <div style="display:flex;justify-content:space-between;color:var(--mu);font-size:11px"><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span></div>
+   <div class="bar" style="margin-top:8px"><span class="chip g">Proposal 1 of 3</span><button class="b" data-dlg="d-split">Split suggested: ends 4 h earlier</button><button class="b pri">Accept proposal</button><button class="b">Dismiss</button><button class="b">Save and next machine</button></div></div>
+  <div class="pane"><h4><span class="num">4</span>Detail</h4><b>ORD-0042 · op10 Laser cut</b><p>Qty 259 · 131 min (OEE 85%)<br>Crew: LASER_OP × 1, HELPER × 1 (pool A: 2 of 2)<br>Material: ready · Release: Wed 08:00</p><p><span class="chip g">Machine free</span> <span class="chip g">Before due</span> <span class="chip a">Pool at 100%</span></p><button class="b">Open Order View</button></div>
+ </div></div>
+<ol class="legend"><li>Machine queue with load per machine; the constraint is marked (26.2, 26.8).</li><li>The three pools with counts that follow the filters; bulk actions appear when rows are selected (30.6).</li><li>Canvas shows saved blocks, proposed blocks (hatched) and late blocks; splits are suggestions only (25.8, D74).</li><li>Detail panel shows the checks of R1 to R7 for the selected operation.</li></ol></section>
+
+<section class="screen" id="s-gantt"><div class="note"><b>Schedule Board</b> (Section 9 and 27): Gantt, Day plan and Shift plan, with scenarios.</div>
+<div class="frame"><div class="bar"><button class="b pri">Gantt</button><button class="b">Day plan</button><button class="b">Shift plan</button><span>Group by</span><button class="b">Machine ▾</button><button class="b">Division ▾</button><button class="b">Late only</button><button class="b">Constraint only</button><span style="flex:1"></span><span class="chip">Scenario: Live</span><button class="b">New scenario</button><button class="b">Compare</button><button class="b">Publish…</button></div>
+<div style="padding:8px 10px">
+<div style="display:grid;grid-template-columns:110px 1fr;font-size:11px;color:var(--mu)"><span></span><div style="display:flex;justify-content:space-between"><span>Mon 14</span><span>Tue 15</span><span>Wed 16</span><span>Thu 17</span><span>Fri 18</span><span>Sat 19</span></div></div>
+<div style="display:grid;grid-template-columns:110px 1fr;align-items:center"><b>LSR-01</b><div class="lane"><div class="blk" style="left:2%;width:20%">005-L1 op10</div><div class="blk" style="left:24%;width:12%">005-L3 op10</div><div class="blk" style="left:52%;width:22%">004-1 op10</div></div>
+<b>PB-01</b><div class="lane"><div class="blk" style="left:6%;width:10%">op25</div><div class="blk" style="left:28%;width:24%">004-1 op20 · overlap</div><div class="blk late" style="left:60%;width:16%">late</div></div>
+<b>PB-02</b><div class="lane"><div class="blk" style="left:8%;width:14%">005 op30</div><div class="blk ghost" style="left:30%;width:12%">downtime</div></div>
+<b>FAB-01</b><div class="lane"><div class="blk" style="left:10%;width:34%">004-1 op30 (part 1 of 3)</div></div></div>
+<p style="color:var(--mu);margin:8px 0 0">Hatched = downtime or non-working gap. Dependency arrows show FS, SS, FF, OVERLAP and SS+FF links (22.8). Drag to move; the validator answers within 200 ms (31.8).</p></div></div></section>
+
+<section class="screen" id="s-machine"><div class="note"><b>Machine View</b> (Section 7): one machine, its summary strip, timeline and queue.</div>
+<div class="frame"><div class="bar"><b>Laser LSR-01</b><span class="chip">Shift A+B</span><span class="chip">OEE 85%</span><span style="flex:1"></span><button class="b">Day</button><button class="b pri">Week</button><button class="b">Add downtime</button><button class="b" data-dlg="d-auto">Auto-plan this machine</button></div>
+<div style="display:flex;gap:8px;padding:8px 10px;flex-wrap:wrap"><div class="kpi">Load<b>86%</b></div><div class="kpi">Booked<b>38.5 h</b></div><div class="kpi">Late ops<b>1</b></div><div class="kpi">Material short<b>0</b></div><div class="kpi">Next free<b>Thu 10:20</b></div><div class="kpi">Downtime<b>2 h</b></div><div class="kpi">Operators<b>2 of 2</b></div><div class="kpi">Setup<b>1.6 h</b></div></div>
+<div style="padding:0 10px 8px"><div class="lane"><div class="blk" style="left:2%;width:20%">001</div><div class="blk" style="left:24%;width:14%">002</div><div class="blk ghost" style="left:44%;width:8%">down</div><div class="blk late" style="left:56%;width:16%">003</div></div></div>
+<div style="padding:0 10px 10px"><table><tr><th>Seq</th><th>Order</th><th>Customer</th><th>Batch</th><th>Operation</th><th>Qty</th><th>Start</th><th>End</th><th>Operators</th><th>Material</th><th>Due</th><th>Slack</th><th>Buffer</th><th>Status</th></tr>
+<tr class="sel"><td>1</td><td>ORD-0042</td><td>ACME</td><td>1/4</td><td>10 Laser cut</td><td>259</td><td>Mon 08:00</td><td>Mon 10:11</td><td>2 (pool)</td><td>● ready</td><td>12-Jan</td><td>180 h</td><td><span class="chip g">Green</span></td><td>Planned</td></tr>
+<tr><td>2</td><td>ORD-0044</td><td>GAMMA</td><td>1/1</td><td>10 Laser cut</td><td>120</td><td>Mon 10:11</td><td>Mon 12:00</td><td>2 (pool)</td><td>● ready</td><td>08-Jan</td><td>96 h</td><td><span class="chip g">Green</span></td><td>Planned</td></tr>
+<tr><td>3</td><td>ORD-0045</td><td>DELTA</td><td>2/3</td><td>20 Deburr</td><td>90</td><td>Wed 13:00</td><td>Wed 15:10</td><td>1</td><td>● short</td><td>24-Dec</td><td><span style="color:#c0392b">-3 h</span></td><td><span class="chip r">Red</span></td><td>Planned</td></tr></table></div></div>
+<ol class="legend"><li>Summary strip of 8 cards (7.2). Timeline with three lanes and a draggable divider to the queue (7.3).</li><li>Clicking a row opens the Operation drawer (7.4) with the crew, material, links and "Move to another machine" (7.5).</li></ol></section>
+
+<section class="screen" id="s-order"><div class="note"><b>Order View</b> (Section 8): header, summary strip, health panel and tabs.</div>
+<div class="frame"><div class="bar"><b>ORD-2026-0042</b><span>ACME Fabricators</span><span class="chip a">At risk</span><span class="chip">Custom</span><span style="flex:1"></span><button class="b">Expedite</button><button class="b">Hold…</button><button class="b pri">Release</button><button class="b">Cancel order</button></div>
+<div style="display:flex;gap:8px;padding:8px 10px;flex-wrap:wrap"><div class="kpi">Due<b>12-Jan</b></div><div class="kpi">Predicted finish<b>10-Jan</b></div><div class="kpi">Progress<b>34%</b></div><div class="kpi">Capital blocked<b>₹ 51,850</b></div><div class="kpi">Buffer<b>Yellow</b></div></div>
+<div style="padding:0 10px"><div style="display:flex;gap:2px;flex-wrap:wrap"><button class="b pri">Plan</button><button class="b">Lines and Jobs</button><button class="b">Batches</button><button class="b">Routing</button><button class="b">Materials</button><button class="b">People</button><button class="b">Progress</button><button class="b">Cost and Capital</button><button class="b">Despatches</button><button class="b">History</button></div>
+<div style="margin:8px 0;border:1px solid var(--ln);padding:6px"><b>Stage timeline</b> Confirm ▸ Release ▸ First op ▸ Last op ▸ Despatch<div class="lane" style="margin-top:6px"><div class="blk" style="left:2%;width:30%">Plan: S10 → S20 (OVERLAP) → S30</div><div class="blk" style="left:40%;width:26%">Weld · SS+FF</div></div></div>
+<div style="display:grid;grid-template-columns:1fr 260px;gap:10px;padding-bottom:10px"><table><tr><th>Batch</th><th>Qty</th><th>Due</th><th>Release</th><th>Zone</th><th>Status</th></tr><tr><td>B1</td><td>250</td><td>05-Jan</td><td>Wed 08:00</td><td><span class="chip g">Green</span></td><td>In progress</td></tr><tr><td>B2</td><td>250</td><td>12-Jan</td><td>Thu 08:00</td><td><span class="chip a">Yellow</span></td><td>Planned</td></tr></table>
+<div style="border:1px solid var(--ln);padding:6px"><b>Order health</b><br><span class="chip g">Route</span> <span class="chip g">BOM</span> <span class="chip a">Material B2</span><br><button class="b" data-dlg="d-split2" style="margin-top:6px">Split batch…</button></div></div></div></div></section>
+
+<section class="screen" id="s-op"><div class="note"><b>Operator screen</b> (Section 16.2, D63): phone first, buttons at least 48 px, English, Hindi or Bengali.</div>
+<div class="phone"><div class="bar"><b>Ravi</b><span>Mon 14-Dec</span><span style="flex:1"></span><button class="b" id="lg-en">EN</button><button class="b" id="lg-hi">हिं</button><button class="b" id="lg-bn">বাং</button></div>
+<div class="bar"><button class="b pri" style="flex:1" id="t-today">Today</button><button class="b" style="flex:1" id="t-next">Next shift</button></div>
+<div class="card"><b style="font-size:16px" id="o-job">Laser cut · LSR-01</b><br><span id="o-meta">ORD-0042 · ACME · SMC-CT-100C × 259</span><br><span id="o-time">08:00 to 10:11</span><br><span class="chip g" id="o-mat">Material ready</span> <span class="chip" id="o-crew">Crew: LASER_OP × 1, HELPER × 1</span>
+<button class="big pri" id="o-start" data-dlg="d-done">Start job</button><button class="big" id="o-prob" data-dlg="d-prob">Report problem</button></div>
+<div class="card"><b>Press brake PB-01</b><br>ORD-0044 · 120 pcs<br><span class="chip a">Waiting for material</span><button class="big" disabled>Start job</button></div></div>
+<ol class="legend"><li>Language switch saves to the profile; missing texts fall back to English.</li><li>Complete dialog asks Quantity done, Scrap and Note; less than planned keeps the rest open (16.2).</li><li>No connection shows a banner and a Retry button; actions are never queued silently.</li></ol></section>
+
+</div>
+<div class="dlg" id="d-save"><div><b>Save plan</b><p>12 operations on 4 machines will be saved to the Live schedule. Undo is possible for 30 minutes.</p><div style="text-align:right"><button class="b" data-close>Cancel</button> <button class="b pri" data-close>Save plan</button></div></div></div>
+<div class="dlg" id="d-split"><div><b>Review split</b> (R31)<table><tr><th>Part</th><th>Machine</th><th>Qty</th><th>Start</th><th>End</th></tr><tr><td>1</td><td>FAB-01</td><td>269</td><td>Mon 08:00</td><td>Wed 11:00</td></tr><tr><td>2</td><td>FAB-02</td><td>268</td><td>Mon 08:00</td><td>Wed 10:40</td></tr><tr><td>3</td><td>FAB-03</td><td>268</td><td>Mon 08:00</td><td>Wed 10:40</td></tr></table><p>Total 805 of 805 · ends 4 h earlier</p><div style="text-align:right"><button class="b" data-close>Cancel</button> <button class="b pri" data-close>Accept split</button></div></div></div>
+<div class="dlg" id="d-split2"><div><b>Split batch</b> (8.7)<p>Quantity 250 → Part A <input size="3" value="150"> Part B <input size="3" value="100"> · due date copied from the source batch</p><div style="text-align:right"><button class="b" data-close>Cancel</button> <button class="b pri" data-close>Split</button></div></div></div>
+<div class="dlg" id="d-auto"><div><b>Auto-plan this machine</b><p>Plans unlocked operations of LSR-01 only. Locked and frozen operations stay.</p><div style="text-align:right"><button class="b" data-close>Cancel</button> <button class="b pri" data-close>Plan</button></div></div></div>
+<div class="dlg" id="d-done"><div><b id="dd-t">Complete job</b><p>Quantity done <input size="4" value="259"> Scrap <input size="3" value="0"><br>Note <input size="24"></p><div style="text-align:right"><button class="b" data-close>Cancel</button> <button class="b pri" data-close>Complete</button></div></div></div>
+<div class="dlg" id="d-prob"><div><b>Report problem</b><p>Type: Machine breakdown · Material missing · Quality issue · Need help<br><label><input type="checkbox" checked> Machine is stopped</label></p><div style="text-align:right"><button class="b" data-close>Cancel</button> <button class="b pri" data-close>Send</button></div></div></div>
+<script>
+const S=[['plan','Planning Workspace'],['gantt','Schedule Board'],['machine','Machine View'],['order','Order View'],['op','Operator screen']];
+const nav=document.getElementById('nav');
+S.forEach((s,i)=>{const b=document.createElement('button');b.textContent=s[1];if(!i)b.className='on';b.onclick=()=>{document.querySelectorAll('.screen').forEach(x=>x.classList.toggle('on',x.id=='s-'+s[0]));nav.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x==b))};nav.appendChild(b)});
+document.addEventListener('click',e=>{const t=e.target;if(t.dataset&&t.dataset.dlg){document.getElementById(t.dataset.dlg).classList.add('on')}
+ if(t.hasAttribute&&t.hasAttribute('data-close'))t.closest('.dlg').classList.remove('on');if(t.classList&&t.classList.contains('dlg'))t.classList.remove('on');
+ const tr=t.closest('tr');if(tr&&tr.parentElement&&!tr.querySelector('th')){tr.parentElement.querySelectorAll('tr').forEach(r=>r.classList.remove('sel'));tr.classList.add('sel')}});
+const L={en:{job:'Laser cut · LSR-01',meta:'ORD-0042 · ACME · SMC-CT-100C × 259',time:'08:00 to 10:11',mat:'Material ready',crew:'Crew: LASER_OP × 1, HELPER × 1',start:'Start job',prob:'Report problem',today:'Today',next:'Next shift',dd:'Complete job'},
+hi:{job:'लेज़र कटिंग · LSR-01',meta:'ORD-0042 · ACME · SMC-CT-100C × 259',time:'08:00 से 10:11',mat:'सामग्री तैयार',crew:'टीम: लेज़र × 1, हेल्पर × 1',start:'जॉब शुरू करें',prob:'समस्या बताएं',today:'आज',next:'अगली शिफ्ट',dd:'जॉब पूरा करें'},
+bn:{job:'লেজার কাটিং · LSR-01',meta:'ORD-0042 · ACME · SMC-CT-100C × 259',time:'08:00 থেকে 10:11',mat:'উপকরণ প্রস্তুত',crew:'দল: লেজার × 1, সহায়ক × 1',start:'কাজ শুরু করুন',prob:'সমস্যা জানান',today:'আজ',next:'পরবর্তী শিফট',dd:'কাজ শেষ করুন'}};
+function lang(k){const x=L[k];[['o-job','job'],['o-meta','meta'],['o-time','time'],['o-mat','mat'],['o-crew','crew'],['o-start','start'],['o-prob','prob'],['t-today','today'],['t-next','next'],['dd-t','dd']].forEach(([i,f])=>document.getElementById(i).textContent=x[f])}
+['en','hi','bn'].forEach(k=>document.getElementById('lg-'+k).onclick=()=>lang(k));
+</script></body></html>

@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Production Planner – Machine, Material, Crew (UI prototype v1.3, with SS+FF link)</title>
+<meta name="claude:search" content="Interactive production planning prototype with a dense machine Gantt, OEE-stretched blocks, crew pools by skill, material checks, split suggestions that the planner confirms, release dates and an operator screen in English, Hindi and Bengali. Resembles a simplified APS scheduler.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{box-sizing:border-box;--bg:#f4f6f9;--sf:#fff;--ink:#17202e;--mu:#667085;--ln:#dfe4ec;--ac:#2d4fd6;--ok:#12805c;--okb:#e3f4ec;--wa:#a35a00;--wab:#fff1da;--bad:#c0302b;--badb:#fde7e5;--pu:#6b46c1;--pub:#efe8fb}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#12161d;--sf:#1a202a;--ink:#e8edf5;--mu:#98a2b3;--ln:#2a3240;--ac:#7c95ff;--ok:#4cc79b;--okb:#17352b;--wa:#f0b04d;--wab:#3a2c12;--bad:#ff7b72;--badb:#3d1c1b;--pu:#b79bff;--pub:#2a2142}}
+:root[data-theme="dark"]{--bg:#12161d;--sf:#1a202a;--ink:#e8edf5;--mu:#98a2b3;--ln:#2a3240;--ac:#7c95ff;--ok:#4cc79b;--okb:#17352b;--wa:#f0b04d;--wab:#3a2c12;--bad:#ff7b72;--badb:#3d1c1b;--pu:#b79bff;--pub:#2a2142}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:13px/1.4 system-ui,"Segoe UI",Arial,sans-serif;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 14px;background:var(--sf);border-bottom:1px solid var(--ln)}
+h1{font-size:14px;margin:0 6px 0 0}
+nav{display:flex;gap:2px;background:var(--bg);padding:2px;border-radius:7px}
+button,select{font:inherit;color:inherit;cursor:pointer}
+nav button{border:0;background:none;padding:4px 12px;border-radius:5px;color:var(--mu)}
+nav button.on{background:var(--sf);color:var(--ink);font-weight:700;box-shadow:0 1px 2px #0002}
+.sp{flex:1}
+.btn{border:1px solid var(--ln);background:var(--sf);padding:4px 10px;border-radius:6px}
+.btn.pri{background:var(--ac);border-color:var(--ac);color:#fff;font-weight:700}
+.btn.sm{padding:2px 8px;font-size:12px}
+.btn:focus-visible,nav button:focus-visible,.job:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
+.sc{padding:2px 10px;border-radius:99px;background:var(--okb);color:var(--ok);font-weight:700;font-size:12px}
+.sc.wi{background:var(--pub);color:var(--pu)}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:10px 14px 0}
+.k{background:var(--sf);border:1px solid var(--ln);border-radius:8px;padding:6px 10px}
+.k b{font-size:18px;display:block}.k span{color:var(--mu);font-size:12px}
+.k.bad b{color:var(--bad)}.k.good b{color:var(--ok)}
+main{display:grid;grid-template-columns:1fr 330px;gap:10px;padding:10px 14px}
+.card{background:var(--sf);border:1px solid var(--ln);border-radius:8px;overflow:hidden}
+.gantt{overflow-x:auto}
+.hd,.row{display:flex;min-width:max-content}
+.lab{position:sticky;left:0;z-index:3;width:130px;flex:none;background:var(--sf);padding:0 10px;display:flex;flex-direction:column;justify-content:center;border-right:1px solid var(--ln);line-height:1.2}
+.lab small{color:var(--mu);font-size:11px}
+.hd{border-bottom:1px solid var(--ln);height:26px}.hd .lab{height:26px}
+.days{display:flex}.days div{width:140px;border-left:1px solid var(--ln);padding:5px 8px;color:var(--mu);font-size:12px}
+.row{height:32px;border-bottom:1px solid var(--ln)}.row:last-child{border:0}
+.lane{position:relative;width:840px;background:repeating-linear-gradient(90deg,transparent 0 139px,var(--ln) 139px 140px)}
+.job{position:absolute;top:3px;height:26px;border-radius:4px;padding:3px 6px;overflow:hidden;cursor:grab;border:1px solid;border-left-width:4px;touch-action:none;user-select:none;font-size:11px;line-height:1.5;white-space:nowrap;text-overflow:ellipsis}
+.job.ok{background:var(--okb);border-color:var(--ok)}.job.mat{background:var(--wab);border-color:var(--wa)}
+.job.late{background:var(--badb);border-color:var(--bad)}.job.nop{background:var(--pub);border-color:var(--pu)}
+.job.sel{box-shadow:0 0 0 2px var(--ac)}
+.leg{display:flex;gap:12px;flex-wrap:wrap;padding:6px 12px;border-top:1px solid var(--ln);color:var(--mu);font-size:12px}
+.leg i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px}
+aside{padding:12px}aside h2{font-size:14px;margin:0 0 2px}aside p{margin:0 0 8px;color:var(--mu)}
+.chk{display:flex;gap:8px;padding:5px 0;border-top:1px solid var(--ln)}.chk em{font-style:normal;font-weight:700;width:16px}
+.chip{margin-top:8px;padding:6px 8px;border-radius:6px;background:var(--pub);color:var(--pu);border:1px solid var(--pu)}
+.chip .btn{margin:4px 6px 0 0}
+.g{color:var(--ok)}.w{color:var(--wa)}.r{color:var(--bad)}.pp{color:var(--pu)}
+table{width:100%;border-collapse:collapse}th,td{padding:5px 12px;text-align:left;border-bottom:1px solid var(--ln);height:28px}th{color:var(--mu);font-weight:500;font-size:12px}
+.bar{height:7px;border-radius:4px;background:var(--ln);overflow:hidden;min-width:100px}.bar i{display:block;height:100%;background:var(--ac)}
+.tag{padding:1px 8px;border-radius:99px;font-size:12px;font-weight:700}
+.op{padding:14px;max-width:560px}
+.op .big{display:block;width:100%;min-height:48px;margin-top:8px;font-size:16px;font-weight:700}
+.op dl{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;margin:10px 0;font-size:15px}.op dt{color:var(--mu)}.op dd{margin:0;font-weight:600}
+.lang{display:flex;gap:6px;margin-bottom:10px}.lang button{min-height:44px;min-width:76px}.lang button.on{background:var(--ac);color:#fff;border-color:var(--ac)}
+#toast{position:fixed;left:50%;bottom:calc(16px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:7px 14px;border-radius:7px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:20}
+#toast.on{opacity:1}
+@media(max-width:820px){main{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,1fr)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+<header>
+<h1>Production Planner</h1>
+<nav id="nav"><button data-v="plan" class="on">Schedule</button><button data-v="mat">Materials</button><button data-v="ppl">People</button><button data-v="opr">Operator screen</button></nav>
+<span class="sp"></span>
+<span class="sc" id="sc">Live plan</span>
+<button class="btn" id="wi">Try a what-if</button>
+<button class="btn" id="dis" hidden>Discard</button>
+<button class="btn pri" id="opt">Optimise plan</button>
+</header>
+<div class="kpis" id="kpis"></div>
+<main><section class="card" id="view"></section><aside class="card" id="side"></aside></main>
+<div id="toast" role="status"></div>
+<script>
+const PX=14,H=60,DAY=10,DAYS=['Mon','Tue','Wed','Thu','Fri','Sat'];
+/* OEE is one value per machine (D22) and stretches the block once (D21). */
+const MC=[{id:'LC',n:'Laser cutter',t:'cut',oee:.75},{id:'PB1',n:'Press brake 1',t:'bend',oee:.70},{id:'PB2',n:'Press brake 2',t:'bend',oee:.72},{id:'RF',n:'Roll former',t:'roll',oee:.80},{id:'WD',n:'Welding bay',t:'weld',oee:.60}];
+/* Operators are headcount pools per skill and shift (D24); the routing step's skill counts (D23). */
+const POOL={cut:2,bend:3,roll:2,weld:3,helper:3};
+const STOCK={'GI sheet 2 mm':{q:800,u:'kg'},'MS plate 8 mm':{q:1400,u:'kg'},'Coil 0.5 mm':{q:2000,u:'kg',po:{t:36,q:3000}},'Weld wire':{q:40,u:'kg'}};
+const MIN_LOT=25,MIN_GAIN=1; /* min split lot 25 (D35); gain in whole hours on this 1-hour grid */
+const J0=[
+{id:1,n:'SMC panel set',d:'SMC',t:'cut',m:'LC',s:0,h:6,due:20,qty:120,crew:[['cut',1],['helper',1]],mt:['GI sheet 2 mm',400]},
+{id:2,n:'Silo hopper rings',d:'Silo',t:'roll',m:'RF',s:4,h:9,due:30,qty:60,crew:[['roll',1],['helper',2]],mt:['MS plate 8 mm',900]},
+{id:3,n:'TR roofing sheet',d:'TR',t:'roll',m:'RF',s:18,h:8,due:28,qty:600,crew:[['roll',1],['helper',2]],mt:['Coil 0.5 mm',1200]},
+{id:4,n:'SMC enclosure bends',d:'SMC',t:'bend',m:'PB1',s:10,h:9,due:26,qty:120,crew:[['bend',1],['helper',1]],mt:['GI sheet 2 mm',300]},
+{id:5,n:'Silo stiffeners',d:'Silo',t:'cut',m:'LC',s:12,h:8,due:40,qty:90,crew:[['cut',1],['helper',1]],mt:['MS plate 8 mm',450]},
+{id:6,n:'TR ridge caps',d:'TR',t:'bend',m:'PB2',s:0,h:6,due:24,qty:200,crew:[['bend',1]],mt:['Coil 0.5 mm',400]},
+{id:7,n:'Silo roof welding',d:'Silo',t:'weld',m:'WD',s:14,h:9,due:34,qty:40,crew:[['weld',2]],mt:['Weld wire',20]},
+{id:8,n:'SMC cabinet welding',d:'SMC',t:'weld',m:'WD',s:30,h:5,due:44,qty:60,crew:[['weld',1]],mt:['Weld wire',15]},
+{id:9,n:'TR gutters',d:'TR',t:'roll',m:'RF',s:40,h:9,due:58,qty:300,crew:[['roll',1],['helper',1]],mt:['Coil 0.5 mm',900]},
+/* Cable tray pair with the combined SS+FF link (D28): op 20 may start after 40 parts of op 10 and must end 2 minutes after op 10 ends. */
+{id:10,n:'Cable tray op 10',d:'SMC',t:'bend',m:'PB2',s:9,h:6,due:40,qty:200,crew:[['bend',1]],mt:['MS plate 8 mm',40]},
+{id:11,n:'Cable tray op 20',d:'SMC',t:'cut',m:'LC',s:11,h:7,due:42,qty:200,crew:[['cut',1]],mt:['GI sheet 2 mm',40],lk:{p:10,xq:40,ff:2}}];
+let jobs,snap=null,sel=1,view='plan',lang='en',nextId=10;
+const $=s=>document.querySelector(s),mc=id=>MC.find(m=>m.id==id);
+const ok=(j,m)=>mc(m).t==j.t;
+const blk=(j,m)=>Math.ceil(j.h/mc(m||j.m).oee-1e-9);       /* machine hours = ideal hours / OEE, rounded up (R6) */
+function seq(){MC.forEach(m=>{let e=0;jobs.filter(j=>j.m==m.id).sort((a,b)=>a.s-b.s||a.id-b.id).forEach(j=>{j.s=Math.max(j.s,e,j.nb||0);e=j.s+blk(j)})})}
+/* SS+FF (R1f, 23.6): S.start >= P.start + time to make xq parts; S.end >= P.end + ff. On this 1-hour grid an equal end time is accepted (2 minutes cannot be drawn). */
+function linkMin(j){const p=jobs.find(x=>x.id==j.lk.p),tx=Math.ceil(blk(p)*j.lk.xq/p.qty-1e-9);return{p,tx,s:p.s+tx,e:p.s+blk(p)}}
+function fixLinks(){for(let i=0;i<3;i++){seq();jobs.filter(j=>j.lk).forEach(j=>{const L=linkMin(j);j.s=Math.max(j.s,L.s,L.e-blk(j))})}seq()}
+function init(){jobs=JSON.parse(JSON.stringify(J0));fixLinks()}
+const hh=h=>DAYS[Math.min(5,Math.floor(h/DAY))]+' '+(8+h%DAY)+':00';
+/* Release (R25, D37): one working day before the first start, never before now. */
+const rel=j=>j.s<=0?'now':hh(Math.max(0,j.s-DAY));
+function calc(){const av={};for(const k in STOCK)av[k]=STOCK[k].q;const use={};for(const k in POOL)use[k]=Array(H+60).fill(0);const R={};
+[...jobs].sort((a,b)=>a.s-b.s||a.id-b.id).forEach(j=>{const bh=blk(j),e=j.s+bh;
+const r={e,bh,late:e>j.due,short:false,crew:null,free:0,cover:false,
+ov:jobs.some(x=>x.id!=j.id&&x.m==j.m&&x.s<e&&j.s<x.s+blk(x))};
+const[k,q]=j.mt,po=STOCK[k].po;
+if(av[k]>=q)av[k]-=q;else{r.short=true;r.free=av[k];r.cover=!!po&&av[k]+po.q>=q}
+if(j.nb!=null&&j.s<j.nb)r.short=true;
+if(j.lk){const L=linkMin(j);r.lk={p:L.p,tx:L.tx,s:L.s,e:L.e,ok1:j.s>=L.s,ok2:e>=L.e};r.lk.ok=r.lk.ok1&&r.lk.ok2}
+for(const[sk,n]of j.crew){for(let h=j.s;h<e;h++){if(use[sk][h]+n>POOL[sk]){r.crew={sk,booked:use[sk][h],cap:POOL[sk]};break}}if(r.crew)break}
+if(!r.crew)for(const[sk,n]of j.crew)for(let h=j.s;h<e;h++)use[sk][h]+=n;
+R[j.id]=r});return{R,av,use}}
+function cls(r){return r.late||r.ov||(r.lk&&!r.lk.ok)?'late':r.short?'mat':r.crew?'nop':'ok'}
+function kpis(C){const n=jobs.length,L=jobs.filter(j=>C.R[j.id].late).length,S=jobs.filter(j=>C.R[j.id].short).length,U=jobs.filter(j=>C.R[j.id].crew).length;
+const ut=Math.round(jobs.reduce((a,j)=>a+blk(j),0)/(MC.length*H)*100);
+$('#kpis').innerHTML=`<div class="k ${L?'bad':'good'}"><b>${Math.round((n-L)/n*100)}%</b><span>Jobs on time (${L} late)</span></div><div class="k"><b>${ut}%</b><span>Load: OEE-stretched hours over raw hours</span></div><div class="k ${S?'bad':'good'}"><b>${S}</b><span>Jobs short of material</span></div><div class="k ${U?'bad':'good'}"><b>${U}</b><span>Jobs without enough crew</span></div>`;return{L,S,U}}
+function plan(C){let h='<div class="gantt"><div class="hd"><div class="lab"><small>Machine (OEE)</small></div><div class="days">'+DAYS.map(d=>`<div>${d}</div>`).join('')+'</div></div>';
+MC.forEach(m=>{h+=`<div class="row"><div class="lab"><b>${m.n}</b><small>${m.t} · OEE ${Math.round(m.oee*100)}%</small></div><div class="lane" data-m="${m.id}">`;
+jobs.filter(j=>j.m==m.id).forEach(j=>{const r=C.R[j.id];h+=`<div class="job ${cls(r)} ${j.id==sel?'sel':''}" tabindex="0" data-id="${j.id}" title="${j.n}: ${j.h} h ideal, ${r.bh} h with OEE" style="left:${j.s*PX}px;width:${r.bh*PX}px"><b>${j.n}</b> ${j.lk?'· SS+FF ':''}${r.short?'· short':''}${r.crew?'· crew':''}</div>`});h+='</div></div>'});
+return h+`</div><div class="leg"><span><i style="background:var(--ok)"></i>Ready</span><span><i style="background:var(--wa)"></i>Material short</span><span><i style="background:var(--pu)"></i>Crew short</span><span><i style="background:var(--bad)"></i>Late or overlapping</span><span>SS+FF: the second operation may start after a number of parts and ends just after the first. Drag a job to move it (matching machine only). Bar length = ideal hours ÷ OEE.</span></div>`}
+function mats(C){return'<table><tr><th>Material</th><th>In stock</th><th>Needed</th><th>Receipt (PO)</th><th>Left after plan</th><th>Status</th></tr>'+Object.keys(STOCK).map(k=>{const need=jobs.filter(j=>j.mt[0]==k).reduce((a,j)=>a+j.mt[1],0),s=STOCK[k].q,po=STOCK[k].po,sh=need>s,cov=po&&need<=s+po.q;
+return`<tr><td>${k}</td><td>${s} ${STOCK[k].u}</td><td>${need}</td><td>${po?po.q+' '+STOCK[k].u+' · '+hh(po.t):'–'}</td><td>${sh?'–'+(need-s):s-need}</td><td><span class="tag" style="background:var(${sh?(cov?'--wab':'--badb'):'--okb'});color:var(${sh?(cov?'--wa':'--bad'):'--ok'})">${sh?(cov?'Covered by incoming':'Order '+(need-s-(po?po.q:0))+' '+STOCK[k].u):'Covered'}</span></td></tr>`}).join('')+'</table>'}
+const SK={cut:'Laser operators',bend:'Press brake operators',roll:'Roll forming operators',weld:'Welders',helper:'Helpers (HELPER pool)'};
+function ppl(C){return'<table><tr><th>Skill pool</th><th>Headcount (shift A)</th><th>Peak booked</th><th>Booked hours</th><th>Week load</th></tr>'+Object.keys(POOL).map(k=>{const u=C.use[k].slice(0,H),pk=Math.max(0,...u),b=u.reduce((a,x)=>a+x,0),p=Math.min(100,Math.round(b/(POOL[k]*H)*100));
+return`<tr><td>${SK[k]}</td><td>${POOL[k]}</td><td>${pk} of ${POOL[k]}</td><td>${b} h</td><td><div class="bar"><i style="width:${p}%"></i></div></td></tr>`}).join('')+'</table><div class="leg">Pool mode (D24): no person is assigned; crew rows of the routing step are booked for the whole block. Named staff can be added later in the same design.</div>'}
+/* Operator screen: English, Hindi, Bengali, chosen per user (D63). Planning screens stay English. Draft wording, to be checked by native speakers. */
+const T={en:{job:'Job',machine:'Machine',qty:'Quantity',crew:'Crew',op:'Operator',help:'Helper',mat:'Material',due:'Due',start:'Planned start',st:'Start job',fin:'Finish job',ok:'Started',done:'Finished',skills:{cut:'Laser',bend:'Press brake',roll:'Roll forming',weld:'Welding',helper:'Helper'},u:'pcs'},
+hi:{job:'जॉब',machine:'मशीन',qty:'मात्रा',crew:'टीम',op:'ऑपरेटर',help:'हेल्पर',mat:'सामग्री',due:'देय समय',start:'योजना शुरू',st:'जॉब शुरू करें',fin:'जॉब पूरा करें',ok:'शुरू हुआ',done:'पूरा हुआ',skills:{cut:'लेज़र',bend:'प्रेस ब्रेक',roll:'रोल फॉर्मिंग',weld:'वेल्डिंग',helper:'हेल्पर'},u:'नग'},
+bn:{job:'কাজ',machine:'মেশিন',qty:'পরিমাণ',crew:'দল',op:'অপারেটর',help:'সহায়ক',mat:'উপকরণ',due:'নির্ধারিত সময়',start:'পরিকল্পিত শুরু',st:'কাজ শুরু করুন',fin:'কাজ শেষ করুন',ok:'শুরু হয়েছে',done:'শেষ হয়েছে',skills:{cut:'লেজার',bend:'প্রেস ব্রেক',roll:'রোল ফর্মিং',weld:'ওয়েল্ডিং',helper:'সহায়ক'},u:'টি'}};
+function opr(C){const t=T[lang],j=jobs.find(x=>x.id==sel)||jobs[0],r=C.R[j.id];
+return`<div class="op"><div class="lang">${[['en','English'],['hi','हिन्दी'],['bn','বাংলা']].map(([k,l])=>`<button class="btn ${k==lang?'on':''}" data-lang="${k}">${l}</button>`).join('')}</div>
+<h2 style="margin:0">${t.job}: ${j.n}</h2><dl><dt>${t.machine}</dt><dd>${mc(j.m).n}</dd><dt>${t.qty}</dt><dd>${j.qty} ${t.u}</dd>
+<dt>${t.crew}</dt><dd>${j.crew.map(([s,n])=>`${t.skills[s]} × ${n} (${s=='helper'?t.help:t.op})`).join('<br>')}</dd>
+<dt>${t.mat}</dt><dd>${j.mt[0]} · ${j.mt[1]} ${STOCK[j.mt[0]].u}</dd><dt>${t.start}</dt><dd>${hh(j.s)}</dd><dt>${t.due}</dt><dd>${hh(j.due)}</dd></dl>
+<button class="btn pri big" data-act="st">${t.st}</button><button class="btn big" data-act="fin">${t.fin}</button></div>`}
+function side(C){const j=jobs.find(x=>x.id==sel);if(!j)return $('#side').innerHTML='<h2>Pick a job</h2><p>Select a job to see why it is green, amber or red.</p>';
+const r=C.R[j.id],row=(i,c,t)=>`<div class="chk"><em class="${c}">${i}</em><span>${t}</span></div>`,po=STOCK[j.mt[0]].po;
+let h=`<h2>${j.n}</h2><p>${j.d} · ${j.qty} pcs · ${j.h} h ideal, ${r.bh} h on ${mc(j.m).n} (OEE ${Math.round(mc(j.m).oee*100)}%)</p>`+
+row(r.ov?'✕':'✓',r.ov?'r':'g',r.ov?'Overlaps another job on this machine. Move one of them.':'Machine is free for this slot')+
+row(r.late?'✕':'✓',r.late?'r':'g',r.late?`Finishes ${hh(r.e)}, after the ${hh(j.due)} due time`:`Finishes ${hh(r.e)}, before the ${hh(j.due)} due time`)+
+row(r.short?'!':'✓',r.short?'w':'g',r.short?(j.nb!=null&&j.s<j.nb?`Starts before the receipt at ${hh(j.nb)}`:`Not enough ${j.mt[0]}: ${r.free} ${STOCK[j.mt[0]].u} free, ${j.mt[1]} needed${r.cover?`. Covered by the receipt at ${hh(po.t)}`:''}`):`${j.mt[1]} ${STOCK[j.mt[0]].u} of ${j.mt[0]} reserved`)+
+row(r.crew?'!':'✓',r.crew?'pp':'g',r.crew?`Skill ${r.crew.sk} has ${r.crew.booked} of ${r.crew.cap} people booked at this time`:`Crew available: ${j.crew.map(([s,n])=>s+' × '+n).join(', ')}`)+
+(r.lk?row(r.lk.ok?'✓':'✕',r.lk.ok?'g':'r',`SS+FF link to ${r.lk.p.n}: may start after ${j.lk.xq} parts (earliest ${hh(r.lk.s)}), must end ${j.lk.ff} minutes after it ends (${hh(r.lk.e)}; equal end accepted on this 1-hour grid)`+(r.lk.ok?'':(r.lk.ok1?'':'. Starts too early.')+(r.lk.ok2?'':' Ends too early.'))):'')+
+row('•','g',`Release to the floor: ${rel(j)} (one working day before the start)`);
+const sp=splitSug(j,r),ms=matSug(j,r);
+if(sp)h+=`<div class="chip">Split suggested: ends ${sp.gain} h earlier on ${sp.m2.n} (${sp.q1} and ${sp.q2} pcs). Nothing changes until you accept.<br><button class="btn sm" data-act="accsplit">Accept split</button><button class="btn sm" data-act="dismiss">Dismiss</button></div>`;
+if(ms)h+=`<div class="chip">Split by available material: start ${ms.a} pcs now, rest ${j.qty-ms.a} pcs after the receipt at ${hh(po.t)}.<br><button class="btn sm" data-act="accmat">Accept split</button><button class="btn sm" data-act="dismiss">Dismiss</button></div>`;
+$('#side').innerHTML=h}
+/* R31 / D34: suggested, never automatic. Two parts of at least 25 pcs, each part pays the setup of its own machine (here 1 h ideal). */
+const dismissed=new Set();
+function splitSug(j,r){if(dismissed.has('s'+j.id)||j.part||j.lk||jobs.some(x=>x.lk&&x.lk.p==j.id))return null;const m2=MC.find(m=>m.t==j.t&&m.id!=j.m);if(!m2||j.qty<2*MIN_LOT)return null;
+const q1=Math.ceil(j.qty/2),q2=j.qty-q1,su=1,hp=su+(j.h-su)/2,e1=j.s+blk({h:hp},j.m),e2=j.s+blk({h:hp},m2.id);
+if(jobs.some(x=>x.id!=j.id&&x.m==m2.id&&x.s<e2&&j.s<x.s+blk(x)))return null;
+const gain=r.e-Math.max(e1,e2);return (gain>=MIN_GAIN||(r.late&&gain>0))?{gain,m2,q1,q2,hp}:null} /* finding 20: only a gain of one hour or more, or a late job */
+function matSug(j,r){if(dismissed.has('m'+j.id)||j.nb!=null)return null;const po=STOCK[j.mt[0]].po;if(!r.short||!po||r.free<=0)return null;
+const pu=j.mt[1]/j.qty,a=Math.floor(r.free/pu);return a>=MIN_LOT&&j.qty-a>=MIN_LOT?{a}:null}
+function draw(){const C=calc();const k=kpis(C);$('#view').innerHTML=view=='plan'?plan(C):view=='mat'?mats(C):view=='ppl'?ppl(C):opr(C);side(C);return k}
+$('#nav').onclick=e=>{const v=e.target.dataset.v;if(!v)return;view=v;document.querySelectorAll('nav button').forEach(b=>b.classList.toggle('on',b.dataset.v==v));draw()};
+function toast(t){const e=$('#toast');e.textContent=t;e.className='on';clearTimeout(toast.t);toast.t=setTimeout(()=>e.className='',2600)}
+function mode(){$('#sc').textContent=snap?'What-if copy: not saved':'Live plan';$('#sc').className='sc'+(snap?' wi':'');$('#wi').textContent=snap?'Save as live plan':'Try a what-if';$('#dis').hidden=!snap}
+$('#wi').onclick=()=>{if(!snap){snap=JSON.stringify(jobs);toast('Safe to experiment. Nothing changes on the live plan.')}else{snap=null;toast('Saved as the live plan')}mode()};
+$('#dis').onclick=()=>{jobs=JSON.parse(snap);snap=null;mode();draw();toast('Back to the live plan')};
+$('#opt').onclick=()=>{const b=draw();if(!snap){snap=JSON.stringify(jobs);mode()}const free={};MC.forEach(m=>free[m.id]=0);
+[...jobs].sort((a,b)=>a.due-b.due).forEach(j=>{const c=MC.filter(m=>m.t==j.t).sort((a,b)=>free[a.id]-free[b.id])[0];j.m=c.id;j.s=Math.max(free[c.id],j.nb||0);free[c.id]=j.s+blk(j)});
+fixLinks();
+const a=draw();toast(`Optimised in a what-if copy: late jobs ${b.L} → ${a.L}, crew short ${b.U} → ${a.U}`)};
+function act(a){const j=jobs.find(x=>x.id==sel);if(!j)return;
+if(a=='dismiss'){dismissed.add('s'+j.id);dismissed.add('m'+j.id);draw();return}
+if(a=='accsplit'){const C=calc(),s=splitSug(j,C.R[j.id]);if(!s)return;const m2=s.m2,old=j.qty;
+j.qty=s.q1;j.h=s.hp;j.n=j.n+' (part 1 of 2)';j.part=1;j.mt=[j.mt[0],Math.round(j.mt[1]*s.q1/old)];
+jobs.push({...JSON.parse(JSON.stringify(j)),id:nextId++,n:j.n.replace('part 1','part 2'),m:m2.id,qty:s.q2,part:2,mt:[j.mt[0],Math.round(j.mt[1]*s.q2/s.q1)]});
+draw();toast('Split accepted: two linked parts');return}
+if(a=='accmat'){const C=calc(),s=matSug(j,C.R[j.id]);if(!s)return;const po=STOCK[j.mt[0]].po,pu=j.mt[1]/j.qty,rest=j.qty-s.a,ratio=rest/j.qty,hB=Math.max(1,Math.round(j.h*ratio));
+const B={...JSON.parse(JSON.stringify(j)),id:nextId++,n:j.n+' (rest after receipt)',qty:rest,mt:[j.mt[0],Math.round(rest*pu)],h:hB,nb:po.t,s:Math.max(j.s,po.t)};
+j.qty=s.a;j.mt=[j.mt[0],Math.round(s.a*pu)];j.h=Math.max(1,j.h-hB);j.n=j.n+' (start now)';jobs.push(B);draw();toast('Split by material accepted');return}
+if(a=='st')toast(T[lang].ok);if(a=='fin')toast(T[lang].done)}
+let D=null;
+document.addEventListener('click',e=>{const b=e.target.closest('[data-act],[data-lang]');if(!b)return;if(b.dataset.lang){lang=b.dataset.lang;draw()}else act(b.dataset.act)});
+document.addEventListener('pointerdown',e=>{const el=e.target.closest('.job');if(!el)return;const j=jobs.find(x=>x.id==el.dataset.id);sel=j.id;D={j,x:e.clientX,s:j.s,mv:false};draw()});
+document.addEventListener('pointermove',e=>{if(!D)return;const dx=e.clientX-D.x;if(Math.abs(dx)>3||D.mv){D.mv=true;D.j.s=Math.max(D.j.nb||0,Math.min(H-blk(D.j),Math.round(D.s+dx/PX)));
+for(const l of document.querySelectorAll('.lane')){const r=l.getBoundingClientRect();if(e.clientY>=r.top&&e.clientY<r.bottom&&ok(D.j,l.dataset.m))D.j.m=l.dataset.m}draw()}});
+document.addEventListener('pointerup',()=>{D=null});
+document.addEventListener('keydown',e=>{if(e.key=='Enter'&&e.target.classList&&e.target.classList.contains('job')){sel=+e.target.dataset.id;draw()}});
+init();draw();
+</script></body></html>
