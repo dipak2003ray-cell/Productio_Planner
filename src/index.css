@@ -1,0 +1,133 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg: #f3f5f8;
+  --sf: #ffffff;
+  --sf-2: #f8fafc;
+  --ink: #17202e;
+  --mu: #526071;
+  --ln: #d8dee8;
+  --ac: #2447c6;
+  --ac-ink: #ffffff;
+  --ok: #116b4d;
+  --ok-bg: #e4f4ee;
+  --warn: #8a4b00;
+  --warn-bg: #fff2dc;
+  --bad: #b42318;
+  --bad-bg: #fdebe9;
+  --pu: #5b3bb5;
+  --pu-bg: #efeafd;
+  --blue: #175cd3;
+  --blue-bg: #e8f1fd;
+  --muted-bg: #eceff4;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #11161e;
+    --sf: #181f2a;
+    --sf-2: #1f2836;
+    --ink: #e9eef5;
+    --mu: #9ba7b8;
+    --ln: #2d3748;
+    --ac: #7a96ff;
+    --ac-ink: #0f172a;
+    --ok: #5cd4a6;
+    --ok-bg: #153429;
+    --warn: #f4b756;
+    --warn-bg: #392a11;
+    --bad: #ff857a;
+    --bad-bg: #3e1d1b;
+    --pu: #bca2ff;
+    --pu-bg: #2a2143;
+    --blue: #7ab3ff;
+    --blue-bg: #162a48;
+    --muted-bg: #232c3b;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: "Plus Jakarta Sans", system-ui, -apple-system, "Segoe UI", Arial, sans-serif;
+  font-size: 13px;
+  line-height: 1.38;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-num,
+.tabular-nums {
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.font-floor {
+  font-family: "Plus Jakarta Sans", "Noto Sans Devanagari", "Noto Sans Bengali", system-ui, sans-serif;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ac);
+  outline-offset: 1px;
+}
+
+/* Dense industrial table rules per spec 6.4 and D62 */
+.pp-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.pp-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--sf-2);
+  color: var(--mu);
+  font-weight: 600;
+  font-size: 12px;
+  text-align: left;
+  padding: 4px 8px;
+  height: 28px;
+  border-bottom: 1px solid var(--ln);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.pp-table tbody td {
+  padding: 4px 8px;
+  height: 28px;
+  border-bottom: 1px solid var(--ln);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.pp-table tbody tr:hover {
+  background: var(--sf-2);
+}
+
+.pp-table .num {
+  text-align: right;
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

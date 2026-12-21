@@ -1,0 +1,74 @@
+import { Navigate, Route, Routes } from 'react-router-dom';
+import { useAuth } from './context/AuthContext';
+import { AppShell } from './components/AppShell';
+import { LoginPage } from './pages/LoginPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { CalendarsPage } from './pages/CalendarsPage';
+import { ImportPage } from './pages/ImportPage';
+import { AuditPage, SettingsPage, UsersPage } from './pages/AdminPages';
+import {
+  CustomersPage,
+  DepartmentsPage,
+  DivisionsPage,
+  EmployeesPage,
+  ItemsPage,
+  MachinesPage,
+  RoutingsPage,
+  RoutingTemplatesPage,
+  StockPage,
+} from './pages/MastersPages';
+import type { Capability } from './shared/rbac';
+
+function Guarded({ cap, children }: { cap: Capability; children: React.ReactNode }) {
+  const { canView } = useAuth();
+  if (!canView(cap)) {
+    return (
+      <div className="p-6 bg-[var(--sf)] border border-[var(--ln)] rounded-md text-xs max-w-lg">
+        <h2 className="text-sm font-semibold m-0 mb-1">Access restricted</h2>
+        <p className="text-[var(--mu)] m-0">Your role does not have permission to view this screen.</p>
+      </div>
+    );
+  }
+  return <>{children}</>;
+}
+
+export function App() {
+  const { user, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg)] text-xs text-[var(--mu)]">
+        Loading Production Planner...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginPage />;
+  }
+
+  return (
+    <AppShell>
+      <Routes>
+        <Route path="/" element={<DashboardPage />} />
+        <Route path="/import" element={<Guarded cap="masters_plant"><ImportPage /></Guarded>} />
+        <Route path="/masters/divisions" element={<Guarded cap="masters_plant"><DivisionsPage /></Guarded>} />
+        <Route path="/masters/departments" element={<Guarded cap="masters_templates"><DepartmentsPage /></Guarded>} />
+        <Route path="/masters/calendars" element={<Guarded cap="masters_plant"><CalendarsPage /></Guarded>} />
+        <Route path="/masters/machines" element={<Guarded cap="masters_plant"><MachinesPage /></Guarded>} />
+        <Route path="/masters/employees" element={<Guarded cap="masters_plant"><EmployeesPage /></Guarded>} />
+        <Route path="/masters/customers" element={<Guarded cap="masters_commercial"><CustomersPage /></Guarded>} />
+        <Route path="/masters/items" element={<Guarded cap="masters_commercial"><ItemsPage /></Guarded>} />
+        <Route path="/masters/routings" element={<Guarded cap="masters_commercial"><RoutingsPage /></Guarded>} />
+        <Route path="/masters/routing-templates" element={<Guarded cap="masters_templates"><RoutingTemplatesPage /></Guarded>} />
+        <Route path="/masters/stock" element={<Guarded cap="materials"><StockPage /></Guarded>} />
+        <Route path="/admin/users" element={<Guarded cap="settings_users"><UsersPage /></Guarded>} />
+        <Route path="/settings" element={<Guarded cap="settings_users"><SettingsPage /></Guarded>} />
+        <Route path="/audit" element={<Guarded cap="audit_log"><AuditPage /></Guarded>} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </AppShell>
+  );
+}
+
+export default App;

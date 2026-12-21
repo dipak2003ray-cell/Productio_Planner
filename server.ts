@@ -1,0 +1,59 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createServer as createViteServer } from 'vite';
+import { createApiApp } from './src/server/app.js';
+import { isDatabaseConfigured } from './src/server/db/pool.js';
+import { runMigrations } from './src/server/db/migrate.js';
+import { ensureEnvAdminUser } from './src/server/auth/routes.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+async function startServer() {
+  const app = createApiApp();
+  const PORT = Number(process.env.PORT) || 3000;
+  const isProd = process.env.NODE_ENV === 'production';
+
+  // Attempt migrations & env Admin bootstrap cleanly if DATABASE_URL is configured
+  if (isDatabaseConfigured()) {
+    try {
+      const applied = await runMigrations();
+      if (applied.length > 0) {
+        console.log(JSON.stringify({ level: 'info', msg: `Applied migrations: ${applied.join(', ')}` }));
+      }
+      await ensureEnvAdminUser();
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'Startup DB migration/bootstrap failed',
+          detail: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  } else {
+    console.log(JSON.stringify({ level: 'warn', msg: 'DATABASE_URL not set — server running in awaiting-database state.' }));
+  }
+
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true, allowedHosts: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.join(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(JSON.stringify({ level: 'info', msg: `Production Planner listening on http://0.0.0.0:${PORT}` }));
+  });
+}
+
+startServer();

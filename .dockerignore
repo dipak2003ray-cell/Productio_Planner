@@ -1,0 +1,9 @@
+docs/
+tests/
+.env
+.env.*
+!.env.example
+node_modules/
+.git/
+dist/
+*.log
