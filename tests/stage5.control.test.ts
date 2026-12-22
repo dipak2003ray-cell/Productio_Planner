@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -742,6 +742,11 @@ const hasTestDb = Boolean(process.env.TEST_DATABASE_URL);
 const requireDb = process.env.REQUIRE_DB_TESTS === '1';
 
 describe('Stage 5 — DB Integration (successor R1a–R1f, materials, people, constraint, alerts)', { skip: !hasTestDb && !requireDb }, () => {
+  after(async () => {
+    const { closeTestDatabasePool } = await import('./helpers/cleanTestDb.js');
+    await closeTestDatabasePool();
+  });
+
   it('verifies successor R1a–R1f move checks, materials issue/return/PR, R7 reassign, constraint release, and alerts dedup', async () => {
     if (!hasTestDb) {
       assert.fail('TEST_DATABASE_URL is required when REQUIRE_DB_TESTS=1');
@@ -919,5 +924,52 @@ describe('Stage 5 — DB Integration (successor R1a–R1f, materials, people, co
       const ev2 = await runAlertEvaluator(client);
       assert.equal(ev2.raised, 0, 'Alert evaluator must be idempotent');
     }, { cleanBefore: true, cleanAfter: true });
+  });
+});
+
+describe('Shared test DB helper — 3 sequential DB tests in one file', { skip: !hasTestDb && !requireDb }, () => {
+  const originalDbUrlAtLoad = process.env.DATABASE_URL;
+
+  after(async () => {
+    const { closeTestDatabasePool } = await import('./helpers/cleanTestDb.js');
+    await closeTestDatabasePool();
+  });
+
+  it('sequential DB test 1/3: runs inside withTestDbTransaction and restores DATABASE_URL', async () => {
+    if (!hasTestDb) assert.fail('TEST_DATABASE_URL is required when REQUIRE_DB_TESTS=1');
+    const { withTestDbTransaction } = await import('./helpers/cleanTestDb.js');
+    await withTestDbTransaction(async (client) => {
+      assert.equal(process.env.DATABASE_URL, process.env.TEST_DATABASE_URL?.trim());
+      await client.query(`INSERT INTO divisions (code, name) VALUES ('SEQ-1', 'Seq One')`);
+      const r = await client.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM divisions WHERE code = 'SEQ-1'`);
+      assert.equal(Number(r.rows[0].cnt), 1);
+    });
+    assert.equal(process.env.DATABASE_URL, originalDbUrlAtLoad);
+  });
+
+  it('sequential DB test 2/3: reuses pool cleanly after test 1 with withTestDatabase and cleans up', async () => {
+    if (!hasTestDb) assert.fail('TEST_DATABASE_URL is required when REQUIRE_DB_TESTS=1');
+    const { withTestDatabase } = await import('./helpers/cleanTestDb.js');
+    const { query } = await import('../src/server/db/pool.js');
+    await withTestDatabase(async () => {
+      const before = await query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM divisions`);
+      assert.equal(Number(before.rows[0].cnt), 0, 'Test 1 must leave zero divisions');
+      await query(`INSERT INTO divisions (code, name) VALUES ('SEQ-2', 'Seq Two')`);
+      const afterIns = await query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM divisions WHERE code = 'SEQ-2'`);
+      assert.equal(Number(afterIns.rows[0].cnt), 1);
+    }, { cleanAfter: true });
+    assert.equal(process.env.DATABASE_URL, originalDbUrlAtLoad);
+  });
+
+  it('sequential DB test 3/3: reuses pool cleanly after test 2 and sees empty business tables', async () => {
+    if (!hasTestDb) assert.fail('TEST_DATABASE_URL is required when REQUIRE_DB_TESTS=1');
+    const { withTestDbTransaction } = await import('./helpers/cleanTestDb.js');
+    await withTestDbTransaction(async (client) => {
+      const res = await client.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM divisions`);
+      assert.equal(Number(res.rows[0].cnt), 0, 'Test 2 must leave zero divisions');
+      const live = await client.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM scenarios WHERE is_live = true AND is_active = true`);
+      assert.equal(Number(live.rows[0].cnt), 1);
+    });
+    assert.equal(process.env.DATABASE_URL, originalDbUrlAtLoad);
   });
 });

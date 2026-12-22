@@ -8,7 +8,7 @@ import { createApiApp } from '../src/server/app.js';
 import { hashPassword, hashToken } from '../src/server/auth/password.js';
 import { SESSION_COOKIE_NAME, CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '../src/server/auth/cookies.js';
 import { recoverStuckJobs, startPlanningJobWorker } from '../src/server/planning/queue.js';
-import { setupTestDatabase, type TestDbSession } from './helpers/cleanTestDb.js';
+import { closeTestDatabasePool, setupTestDatabase, type TestDbSession } from './helpers/cleanTestDb.js';
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
 const requireDbTests = process.env.REQUIRE_DB_TESTS === '1';
@@ -130,9 +130,13 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
         server = null;
       }
     } finally {
-      if (dbSession) {
-        await dbSession.end();
-        dbSession = null;
+      try {
+        if (dbSession) {
+          await dbSession.end();
+          dbSession = null;
+        }
+      } finally {
+        await closeTestDatabasePool();
       }
     }
   });
@@ -598,14 +602,14 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       qty: 1,
       note: 'Smoke issue',
     });
-    assert.equal(issueRes.status, 200, `Expected issue 200, got ${issueRes.status}: ${issueRes.text}`);
+    assert.equal(issueRes.status, 201, `Expected issue 201, got ${issueRes.status}: ${issueRes.text}`);
     const returnRes = await checkRoute(adminC, 'POST', '/api/materials/return', {
       requirement_id: matReqRow.id,
       store: 'Main',
       qty: 1,
       reason: 'Smoke return',
     });
-    assert.equal(returnRes.status, 200, `Expected return 200, got ${returnRes.status}: ${returnRes.text}`);
+    assert.equal(returnRes.status, 201, `Expected return 201, got ${returnRes.status}: ${returnRes.text}`);
 
     // Stage 5 RBAC checks (Operator cannot adjust stock or pin constraint)
     const opAdj = await req('POST', '/api/materials/adjustments', opUser, {

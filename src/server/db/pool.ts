@@ -23,6 +23,14 @@ export function getPool(): pg.Pool {
   return poolInstance;
 }
 
+export async function closePool(): Promise<void> {
+  if (poolInstance) {
+    const p = poolInstance;
+    poolInstance = null;
+    await p.end();
+  }
+}
+
 export async function checkDatabaseHealth(): Promise<{
   configured: boolean;
   connected: boolean;

@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   nextStepCode,
@@ -316,6 +316,11 @@ const hasTestDb = Boolean(process.env.TEST_DATABASE_URL);
 const requireDb = process.env.REQUIRE_DB_TESTS === '1';
 
 describe('Stage 4 — DB integration & 5,000-op performance', { skip: !hasTestDb && !requireDb }, () => {
+  after(async () => {
+    const { closeTestDatabasePool } = await import('./helpers/cleanTestDb.js');
+    await closeTestDatabasePool();
+  });
+
   it('runs migrations, enqueues/cancels jobs_queue (T83), and handles 5,000-op schedule query inside rolled-back tx', async () => {
     if (!hasTestDb) {
       assert.fail('TEST_DATABASE_URL is required when REQUIRE_DB_TESTS=1');

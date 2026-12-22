@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { query } from '../src/server/db/pool.js';
 import { runMigrations } from '../src/server/db/migrate.js';
 import { hashPassword, verifyPassword } from '../src/server/auth/password.js';
-import { setupTestDatabase, type TestDbSession } from './helpers/cleanTestDb.js';
+import { closeTestDatabasePool, setupTestDatabase, type TestDbSession } from './helpers/cleanTestDb.js';
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
 const requireDbTests = process.env.REQUIRE_DB_TESTS === '1';
@@ -16,9 +16,13 @@ describe('Stage 1 — Database Integration Tests (requires TEST_DATABASE_URL)', 
   let dbSession: TestDbSession | null = null;
 
   after(async () => {
-    if (dbSession) {
-      await dbSession.end();
-      dbSession = null;
+    try {
+      if (dbSession) {
+        await dbSession.end();
+        dbSession = null;
+      }
+    } finally {
+      await closeTestDatabasePool();
     }
   });
 

@@ -23,7 +23,7 @@ import {
 import { canEdit, canView } from '../src/shared/rbac.js';
 import type { Role } from '../src/shared/constants.js';
 import { plan, type ScheduleInput } from '../src/engine/index.js';
-import { getPool, isDatabaseConfigured } from '../src/server/db/pool.js';
+import { closeTestDatabasePool } from './helpers/cleanTestDb.js';
 import {
   allocateOrderNumber,
   cancelOrderTx,
@@ -360,9 +360,7 @@ async function seedFixtureInTx(client: pg.PoolClient) {
 
 describe('Stage 3 — Database Integration Tests (requires TEST_DATABASE_URL)', { skip: !testDbUrl ? 'TEST_DATABASE_URL is not configured in Secrets.' : false }, () => {
   after(async () => {
-    if (testDbUrl && isDatabaseConfigured()) {
-      await getPool().end().catch(() => {});
-    }
+    await closeTestDatabasePool();
   });
 
   it('allocates sequential order numbers and never reuses deleted Draft numbers', async () => {
