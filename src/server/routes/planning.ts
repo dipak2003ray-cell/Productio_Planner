@@ -1260,13 +1260,14 @@ planningRouter.get('/orders/:orderNo/view', requireCapability('order_view', 'vie
         [order.id],
       ),
       query(
-        `SELECT mr.*, ol.line_no, i.code AS item_code, i.name AS item_name, i.uom, i.std_cost_paise
+        `SELECT mr.*, ol.line_no, b.batch_code, b.batch_no, i.code AS item_code, i.name AS item_name, i.uom, i.std_cost_paise
            FROM material_requirements mr
+           JOIN batches b ON b.id = mr.batch_id
            JOIN jobs j ON j.id = mr.job_id
            JOIN order_lines ol ON ol.id = j.order_line_id
            JOIN items i ON i.id = mr.rm_item_id
           WHERE ol.order_id = $1 AND mr.is_active = true
-          ORDER BY mr.needed_by NULLS LAST, i.code`,
+          ORDER BY b.batch_no NULLS LAST, mr.step_code, mr.needed_by NULLS LAST, i.code`,
         [order.id],
       ),
       query(
@@ -1610,6 +1611,7 @@ planningRouter.get('/planning/machines/:machineId/available', requireCapability(
     const scenarioId = await resolveScenarioId(req.query.scenario_id || req.query.scenario);
     const includePlanned = req.query.include_planned === 'true';
     const includeUnplannedPreds = req.query.include_unplanned_predecessors !== 'false';
+    const respectMaterial = req.query.respect_material !== 'false';
     const showHeld = req.query.show_held === 'true';
 
     const mRes = await query<{ id: string; code: string; name: string; machine_group_id: string; group_name: string; status: string; speed_factor: string }>(
@@ -1671,6 +1673,7 @@ planningRouter.get('/planning/machines/:machineId/available', requireCapability(
         { includePlanned, includeUnplannedPredecessors: includeUnplannedPreds, showHeldOrders: showHeld },
       );
       if (!check.available) continue;
+      if (respectMaterial && r.material_shortage) continue;
       rows.push({
         operation_id: r.id,
         order_no: r.order_no,

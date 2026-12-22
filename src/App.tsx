@@ -23,6 +23,10 @@ import { MachineViewPage } from './pages/MachineViewPage';
 import { OrderViewPage } from './pages/OrderViewPage';
 import { ScheduleBoardPage } from './pages/ScheduleBoardPage';
 import { PlanningWorkspacePage } from './pages/PlanningWorkspacePage';
+import { MaterialsPage } from './pages/MaterialsPage';
+import { PeoplePage } from './pages/PeoplePage';
+import { ConstraintPage } from './pages/ConstraintPage';
+import { CampaignsPage } from './pages/CampaignsPage';
 import type { Capability } from './shared/rbac';
 
 function Guarded({ cap, children }: { cap: Capability; children: React.ReactNode }) {
@@ -66,6 +70,10 @@ export function App() {
         <Route path="/orders/new" element={<Guarded cap="orders_edit"><OrderFormPage /></Guarded>} />
         <Route path="/orders/:orderNo" element={<Guarded cap="order_view"><OrderViewPage /></Guarded>} />
         <Route path="/orders/:orderNo/edit" element={<Guarded cap="order_view"><OrderFormPage /></Guarded>} />
+        <Route path="/materials" element={<Guarded cap="materials"><MaterialsPage /></Guarded>} />
+        <Route path="/people" element={<Guarded cap="people"><PeoplePage /></Guarded>} />
+        <Route path="/constraint" element={<Guarded cap="constraint_view"><ConstraintPage /></Guarded>} />
+        <Route path="/campaigns" element={<Guarded cap="planning_workspace"><CampaignsPage /></Guarded>} />
         <Route path="/import" element={<Guarded cap="masters_plant"><ImportPage /></Guarded>} />
         <Route path="/masters/divisions" element={<Guarded cap="masters_plant"><DivisionsPage /></Guarded>} />
         <Route path="/masters/departments" element={<Guarded cap="masters_templates"><DepartmentsPage /></Guarded>} />

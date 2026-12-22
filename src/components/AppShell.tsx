@@ -4,11 +4,12 @@ import {
   Menu, Search, Bell, HelpCircle, ChevronDown, LayoutDashboard,
   CalendarDays, Sliders, FileText, Boxes, Users, ClipboardList,
   Settings, ShieldCheck, Upload, Database, GitBranch, Layers,
-  Factory, Clock, Building2, UserCheck, Package, AlertTriangle, Kanban,
+  Factory, Clock, Building2, UserCheck, Package, AlertTriangle, Kanban, Gauge, Repeat,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
 import { Drawer } from './Drawer';
+import { AlertsDrawer } from './AlertsDrawer';
 
 interface SearchResult {
   orders: { id: string; code: string; name: string }[];
@@ -27,6 +28,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [searchResults, setSearchResults] = useState<SearchResult | null>(null);
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
+  const [showAlerts, setShowAlerts] = useState(false);
   const [showPwModal, setShowPwModal] = useState(false);
   const [alertCounts, setAlertCounts] = useState({ critical: 0, warning: 0 });
   const [scenarioName, setScenarioName] = useState('Live');
@@ -83,6 +85,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           else if (k === 'o') navigate('/orders/list');
           else if (k === 's') navigate('/schedule');
           else if (k === 'p') navigate('/planning');
+          else if (k === 'c') navigate('/constraint');
         } else if (k === 'g') {
           gPending = true;
           gTimer = window.setTimeout(() => { gPending = false; }, 900);
@@ -202,7 +205,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {canView('alerts') && (
             <button
               type="button"
-              onClick={() => showToast('No open alerts. Alerts engine runs in Stage 5.')}
+              onClick={() => setShowAlerts(true)}
               aria-label="Alerts"
               title="Alerts"
               className="h-8 px-2 inline-flex items-center gap-1.5 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] text-xs cursor-pointer whitespace-nowrap shrink-0"
@@ -302,6 +305,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Link to="/orders/list" className={navLinkClass('/orders/list')} title="Order View">
               <ClipboardList className="w-4 h-4 shrink-0" />
               {!collapsed && <span>Order View</span>}
+            </Link>
+          )}
+          {canView('materials') && (
+            <Link to="/materials" className={navLinkClass('/materials')} title="Materials">
+              <Boxes className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Materials</span>}
+            </Link>
+          )}
+          {canView('people') && (
+            <Link to="/people" className={navLinkClass('/people')} title="People">
+              <Users className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>People</span>}
+            </Link>
+          )}
+          {canView('constraint_view') && (
+            <Link to="/constraint" className={navLinkClass('/constraint')} title="Constraint & Buffers">
+              <Gauge className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Constraint & Buffers</span>}
+            </Link>
+          )}
+          {canView('planning_workspace') && (
+            <Link to="/campaigns" className={navLinkClass('/campaigns')} title="Campaigns">
+              <Repeat className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Campaigns</span>}
             </Link>
           )}
           {canView('masters_plant') && (
@@ -422,7 +449,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               <div className="mt-1 flex items-center gap-1.5">
                 <Sliders className="w-3 h-3" />
-                <span>Stage 4 · Planning</span>
+                <span>Stage 5 · Materials, People & Constraint</span>
               </div>
             </div>
           )}
@@ -458,9 +485,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <dt className="font-num font-semibold">G O</dt><dd>Order View</dd>
           <dt className="font-num font-semibold">G S</dt><dd>Schedule Board</dd>
           <dt className="font-num font-semibold">G P</dt><dd>Planning Workspace</dd>
-          <dt className="font-num font-semibold">G C</dt><dd>Constraint & Buffers (Stage 5)</dd>
+          <dt className="font-num font-semibold">G C</dt><dd>Constraint & Buffers</dd>
         </dl>
       </Drawer>
+
+      {/* Alerts drawer (Section 18) */}
+      <AlertsDrawer
+        open={showAlerts}
+        onClose={() => setShowAlerts(false)}
+        onCountsChange={(c) => setAlertCounts({ critical: c.critical, warning: c.warning })}
+      />
 
       {/* Change password drawer */}
       <Drawer

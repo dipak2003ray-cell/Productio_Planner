@@ -1531,6 +1531,9 @@ export function planWithDbr(input: ScheduleInput, options: PlanOptions = {}): Db
       if (!firstCOp || firstCOp.start === null || firstCOp.machineIds.length === 0) continue;
       const cm = calMap[firstCOp.machineIds[0]];
       const targetEnd = cbMin > 0 ? cm.retreat(firstCOp.start, cbMin) : firstCOp.start;
+      if (!Number.isFinite(targetEnd) || targetEnd < 0) {
+        penetratedJobs.add(jId);
+      }
 
       // Walk upstream predecessors backwards from first constraint op.
       const upstreamSet = new Set<number>();

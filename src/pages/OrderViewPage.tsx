@@ -79,6 +79,11 @@ interface OrderViewPayload {
   materials: Array<{
     id: string;
     line_no: number;
+    batch_code?: string;
+    batch_no?: number;
+    step_code?: string;
+    supply?: string;
+    from_step_code?: string | null;
     item_code: string;
     item_name: string;
     required_qty: string | number;
@@ -129,6 +134,7 @@ export function OrderViewPage() {
   const [data, setData] = useState<OrderViewPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [drawerOpId, setDrawerOpId] = useState<string | null>(null);
+  const [groupMatByStage, setGroupMatByStage] = useState(true);
   const [showExpedite, setShowExpedite] = useState(false);
   const [expediteReason, setExpediteReason] = useState('');
   const [splitTarget, setSplitTarget] = useState<{ batch_id: string; batch_code: string; qty: string } | null>(null);
@@ -540,35 +546,92 @@ export function OrderViewPage() {
       )}
 
       {tab === 'materials' && (
-        <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-x-auto">
-          <table className="w-full border-collapse text-xs">
-            <thead>
-              <tr className="bg-[var(--sf-2)] border-b border-[var(--ln)] text-left text-[var(--mu)]">
-                <th className="px-2.5 py-2">Line</th>
-                <th className="px-2.5 py-2">Material</th>
-                <th className="px-2.5 py-2 text-right">Need</th>
-                <th className="px-2.5 py-2 text-right">Issued</th>
-                <th className="px-2.5 py-2">Needed by</th>
-                <th className="px-2.5 py-2">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.materials.length === 0 ? (
-                <tr><td colSpan={6} className="px-3 py-6 text-center text-[var(--mu)]">No material requirements recorded.</td></tr>
-              ) : (
-                data.materials.map((m) => (
-                  <tr key={m.id} className="border-b border-[var(--ln)]/70">
-                    <td className="px-2.5 py-2 tabular-nums">{m.line_no}</td>
-                    <td className="px-2.5 py-2">{m.item_code} — {m.item_name}</td>
-                    <td className="px-2.5 py-2 text-right tabular-nums">{Number(m.required_qty)} {m.uom}</td>
-                    <td className="px-2.5 py-2 text-right tabular-nums">{Number(m.issued_qty)}</td>
-                    <td className="px-2.5 py-2 tabular-nums">{m.needed_by ? String(m.needed_by).slice(0, 10) : '—'}</td>
-                    <td className={`px-2.5 py-2 font-medium ${m.status === 'Short' ? 'text-[var(--bad)]' : 'text-[var(--ok)]'}`}>{m.status}</td>
+        <div className="flex flex-col gap-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-[var(--mu)]">Stage-wise BOM & requirement status</span>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={groupMatByStage}
+                onChange={(e) => setGroupMatByStage(e.target.checked)}
+              />
+              <span>Group by stage</span>
+            </label>
+          </div>
+          <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-x-auto">
+            {data.materials.length === 0 ? (
+              <div className="px-3 py-6 text-center text-[var(--mu)]">No material requirements recorded.</div>
+            ) : groupMatByStage ? (
+              (() => {
+                const groups = new Map<string, typeof data.materials>();
+                for (const m of data.materials) {
+                  const key = `${m.batch_code || `Line ${m.line_no}`} · Step ${m.step_code || '—'}`;
+                  if (!groups.has(key)) groups.set(key, []);
+                  groups.get(key)!.push(m);
+                }
+                return Array.from(groups.entries()).map(([label, rows]) => (
+                  <div key={label} className="border-b border-[var(--ln)] last:border-b-0">
+                    <div className="px-2.5 py-1.5 bg-[var(--sf-2)] font-semibold border-b border-[var(--ln)]/60">
+                      {label}
+                    </div>
+                    <table className="w-full border-collapse text-xs">
+                      <thead>
+                        <tr className="text-left text-[var(--mu)] border-b border-[var(--ln)]/60">
+                          <th className="px-2.5 py-1.5">Material</th>
+                          <th className="px-2.5 py-1.5">Supply</th>
+                          <th className="px-2.5 py-1.5 text-right">Need</th>
+                          <th className="px-2.5 py-1.5 text-right">Issued</th>
+                          <th className="px-2.5 py-1.5">Needed by</th>
+                          <th className="px-2.5 py-1.5">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.map((m) => (
+                          <tr key={m.id} className="border-b border-[var(--ln)]/40 last:border-b-0">
+                            <td className="px-2.5 py-1.5">{m.item_code} — {m.item_name}</td>
+                            <td className="px-2.5 py-1.5 text-[var(--mu)]">
+                              {m.supply === 'Earlier step' && m.from_step_code ? `From step ${m.from_step_code}` : 'Stock'}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right tabular-nums">{Number(m.required_qty)} {m.uom}</td>
+                            <td className="px-2.5 py-1.5 text-right tabular-nums">{Number(m.issued_qty)}</td>
+                            <td className="px-2.5 py-1.5 tabular-nums">{m.needed_by ? String(m.needed_by).slice(0, 10) : '—'}</td>
+                            <td className={`px-2.5 py-1.5 font-medium ${m.status === 'Short' ? 'text-[var(--bad)]' : 'text-[var(--ok)]'}`}>{m.status}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ));
+              })()
+            ) : (
+              <table className="w-full border-collapse text-xs">
+                <thead>
+                  <tr className="bg-[var(--sf-2)] border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                    <th className="px-2.5 py-2">Line / Batch</th>
+                    <th className="px-2.5 py-2">Step</th>
+                    <th className="px-2.5 py-2">Material</th>
+                    <th className="px-2.5 py-2 text-right">Need</th>
+                    <th className="px-2.5 py-2 text-right">Issued</th>
+                    <th className="px-2.5 py-2">Needed by</th>
+                    <th className="px-2.5 py-2">Status</th>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+                </thead>
+                <tbody>
+                  {data.materials.map((m) => (
+                    <tr key={m.id} className="border-b border-[var(--ln)]/70">
+                      <td className="px-2.5 py-2 tabular-nums">{m.batch_code || m.line_no}</td>
+                      <td className="px-2.5 py-2 font-num">{m.step_code || '—'}</td>
+                      <td className="px-2.5 py-2">{m.item_code} — {m.item_name}</td>
+                      <td className="px-2.5 py-2 text-right tabular-nums">{Number(m.required_qty)} {m.uom}</td>
+                      <td className="px-2.5 py-2 text-right tabular-nums">{Number(m.issued_qty)}</td>
+                      <td className="px-2.5 py-2 tabular-nums">{m.needed_by ? String(m.needed_by).slice(0, 10) : '—'}</td>
+                      <td className={`px-2.5 py-2 font-medium ${m.status === 'Short' ? 'text-[var(--bad)]' : 'text-[var(--ok)]'}`}>{m.status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
 

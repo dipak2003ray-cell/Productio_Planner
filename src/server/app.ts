@@ -7,6 +7,9 @@ import { adminRouter } from './routes/admin.js';
 import { mastersRouter } from './routes/masters.js';
 import { ordersRouter } from './routes/orders.js';
 import { planningRouter } from './routes/planning.js';
+import { materialsRouter } from './routes/materials.js';
+import { peopleRouter } from './routes/people.js';
+import { constraintRouter } from './routes/constraint.js';
 
 export function isBlockedDocsPath(rawUrl: string): boolean {
   const withoutQuery = rawUrl.split('?')[0]?.split('#')[0] || '';
@@ -82,6 +85,9 @@ export function createApiApp(): express.Express {
   app.use('/api/masters', mastersRouter);
   app.use('/api', ordersRouter);
   app.use('/api', planningRouter);
+  app.use('/api', materialsRouter);
+  app.use('/api', peopleRouter);
+  app.use('/api', constraintRouter);
 
   // API 404
   app.use('/api', (_req, res) => {

@@ -483,6 +483,189 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     await checkRoute(adminC, 'POST', `/api/operations/${op1Id}/unschedule`, { scenario_id: liveScenId });
     await checkRoute(adminC, 'POST', `/api/orders/${ordNo}/expedite`, { reason: 'Smoke expedite' });
 
+    // 8. Stage 5 route coverage: Materials, People, Constraint, Campaigns, Alerts
+    // 8a. Materials
+    const matOv = await checkRoute(adminC, 'GET', '/api/materials/overview');
+    assert.equal(matOv.status, 200);
+    await checkRoute(adminC, 'GET', '/api/materials/export.csv');
+    await checkRoute(adminC, 'GET', `/api/materials/items/${rmId}`);
+    await checkRoute(adminC, 'GET', '/api/materials/shortages');
+    const iqRes = await checkRoute(adminC, 'GET', '/api/materials/issue-queue');
+    assert.equal(iqRes.status, 200);
+    await checkRoute(adminC, 'GET', '/api/materials/import/template.xlsx');
+    await checkRoute(adminC, 'POST', '/api/materials/adjustments', {
+      item_id: rmId,
+      store: 'Main',
+      type: 'Receipt',
+      qty: 50,
+      unit_cost: 120,
+      reason: 'Smoke opening receipt',
+    });
+    const prCreate = await checkRoute(adminC, 'POST', '/api/materials/purchase-requests', {
+      item_id: rmId,
+      qty: 10,
+      need_by: dueStr,
+      reason: 'Smoke PR',
+    });
+    assert.equal(prCreate.status, 201);
+    const prId = String((prCreate.json.item as { id?: string })?.id || prCreate.json.id || '');
+    await checkRoute(adminC, 'GET', '/api/materials/purchase-requests');
+    await checkRoute(adminC, 'POST', '/api/materials/purchase-requests/bulk-shortages', {});
+    if (prId) {
+      await checkRoute(adminC, 'POST', `/api/materials/purchase-requests/${prId}/mark-ordered`, {
+        po_no: `PO-SMK-${tag}`,
+        supplier: 'Smoke Supplier',
+        ordered_qty: 10,
+        expected_date: dueStr,
+      });
+    }
+    const prCancel = await checkRoute(adminC, 'POST', '/api/materials/purchase-requests', {
+      item_id: rmId,
+      qty: 5,
+      need_by: dueStr,
+      reason: 'Smoke cancel PR',
+    });
+    const prCancelId = String((prCancel.json.item as { id?: string })?.id || prCancel.json.id || '');
+    if (prCancelId) {
+      await checkRoute(adminC, 'POST', `/api/materials/purchase-requests/${prCancelId}/cancel`, {});
+    }
+    // Ensure a material_requirement exists so issue/return smoke tests always run
+    let matReqRow = (await query<{ id: string }>(
+      `SELECT id FROM material_requirements WHERE batch_id = $1 AND is_active = true LIMIT 1`,
+      [batchId],
+    )).rows[0];
+    if (!matReqRow) {
+      matReqRow = (await query<{ id: string }>(
+        `INSERT INTO material_requirements (job_id, batch_id, step_code, rm_item_id, required_qty, status, needed_by, created_by, updated_by)
+         VALUES ($1, $2, 'OP10', $3, 10, 'Short', $4::timestamptz, $5, $5) RETURNING id`,
+        [jobIdDb, batchId, rmId, `${workDay}T08:00:00+05:30`, adminC.userId],
+      )).rows[0];
+    }
+    const issueRes = await checkRoute(adminC, 'POST', '/api/materials/issue', {
+      requirement_id: matReqRow.id,
+      store: 'Main',
+      qty: 1,
+      note: 'Smoke issue',
+    });
+    assert.equal(issueRes.status, 200, `Expected issue 200, got ${issueRes.status}: ${issueRes.text}`);
+    const returnRes = await checkRoute(adminC, 'POST', '/api/materials/return', {
+      requirement_id: matReqRow.id,
+      store: 'Main',
+      qty: 1,
+      reason: 'Smoke return',
+    });
+    assert.equal(returnRes.status, 200, `Expected return 200, got ${returnRes.status}: ${returnRes.text}`);
+
+    // Stage 5 RBAC checks (Operator cannot adjust stock or pin constraint)
+    const opAdj = await req('POST', '/api/materials/adjustments', opUser, {
+      item_id: rmId, store: 'Main', type: 'Receipt', qty: 1, unit_cost: 10, reason: 'Denied',
+    });
+    assert.equal(opAdj.status, 403);
+    const opPin = await req('POST', '/api/constraint/pin', opUser, { resource_key: `group:SMK-GA-${tag}` });
+    assert.equal(opPin.status, 403);
+
+    // 8b. People
+    await checkRoute(adminC, 'GET', '/api/people/mode');
+    await checkRoute(adminC, 'GET', '/api/people/roster');
+    await checkRoute(adminC, 'GET', '/api/people/skills-matrix');
+    await checkRoute(adminC, 'PUT', '/api/people/skills-matrix', { employee_id: empId, skill_id: skillId, level: 2 });
+    await checkRoute(adminC, 'GET', '/api/people/skills-matrix/export.csv');
+    await checkRoute(adminC, 'GET', '/api/people/load');
+    await checkRoute(adminC, 'GET', '/api/people/pools');
+    await checkRoute(adminC, 'PUT', '/api/people/pools/headcount', {
+      calendar_id: calId,
+      shift_code: 'A',
+      skill_id: skillId,
+      headcount: 3,
+    });
+    const adjCreate = await checkRoute(adminC, 'POST', '/api/people/pools/adjustments', {
+      adj_date: workDay,
+      shift_code: 'A',
+      skill_id: skillId,
+      reduce_by: 1,
+      reason: 'Smoke training',
+    });
+    const adjId = String(adjCreate.json.id || '');
+    if (adjId) {
+      await checkRoute(adminC, 'DELETE', `/api/people/pools/adjustments/${adjId}`);
+    }
+    const lvCreate = await checkRoute(adminC, 'POST', '/api/people/leaves', {
+      employee_id: empId,
+      from_date: workDay,
+      to_date: workDay,
+      leave_type: 'Planned leave',
+      note: 'Smoke leave',
+    });
+    const lvId = String(lvCreate.json.id || '');
+    await checkRoute(adminC, 'GET', '/api/people/leaves');
+    if (lvId) {
+      await checkRoute(adminC, 'PATCH', `/api/people/leaves/${lvId}`, { note: 'Smoke leave updated' });
+      await checkRoute(adminC, 'POST', `/api/people/leaves/${lvId}/find-replacements`, {});
+      await checkRoute(adminC, 'POST', `/api/people/leaves/${lvId}/apply-replacements`, { replacements: [] });
+      await checkRoute(adminC, 'DELETE', `/api/people/leaves/${lvId}`);
+    }
+
+    // 8c. Constraint, Buffers, Rope & Campaigns
+    const conOv = await checkRoute(adminC, 'GET', '/api/constraint/overview');
+    assert.equal(conOv.status, 200);
+    await checkRoute(adminC, 'POST', '/api/constraint/recheck', {});
+    await checkRoute(adminC, 'POST', '/api/constraint/pin', { resource_key: `group:SMK-GA-${tag}` });
+    await checkRoute(adminC, 'POST', '/api/constraint/unpin', {});
+    const conReplan = await checkRoute(adminC, 'POST', '/api/constraint/replan', {});
+    const conJobId = String(conReplan.json.id || conReplan.json.job_id || '');
+    if (conJobId) {
+      await checkRoute(adminC, 'POST', `/api/jobs/${conJobId}/cancel`, {});
+    }
+    const extraRes = await checkRoute(adminC, 'POST', '/api/constraint/extra-time', {
+      machine_group_id: mgAId,
+      exception_date: dueStr,
+      start_time: '18:00',
+      end_time: '20:00',
+      reason: 'Smoke extra time',
+    });
+    assert.equal(extraRes.status, 201);
+    assert.equal(extraRes.json.toast, 'Extra time added: 2 hours. Re-plan to use it.');
+    await checkRoute(adminC, 'GET', '/api/constraint/drum/export.csv');
+    await checkRoute(adminC, 'POST', '/api/constraint/batches/release-due', {});
+    await checkRoute(adminC, 'GET', '/api/campaigns');
+    await checkRoute(adminC, 'PUT', '/api/campaigns/settings', { campaign_window_days: 3, w_setup: 10, machine_group_id: mgAId, setup_by_family: true });
+
+    // 8d. Alerts drawer API
+    await checkRoute(adminC, 'POST', '/api/alerts/evaluate', {});
+    const alList = await checkRoute(adminC, 'GET', '/api/alerts?tab=open');
+    assert.equal(alList.status, 200);
+    const firstAlertId = String(((alList.json.items as Array<{ id?: string }>) || [])[0]?.id || '');
+    if (firstAlertId) {
+      await checkRoute(adminC, 'POST', `/api/alerts/${firstAlertId}/snooze`, {});
+      await checkRoute(adminC, 'POST', `/api/alerts/${firstAlertId}/acknowledge`, {});
+    }
+    await checkRoute(adminC, 'POST', '/api/alerts/acknowledge-all', {});
+
+    // 8e. Successor link violation check in drag-and-drop smoke test (R1a)
+    const linkRow = (await query<{ predecessor_operation_id: string; successor_operation_id: string }>(
+      `SELECT predecessor_operation_id, successor_operation_id FROM operation_links WHERE batch_id = $1 AND link_type = 'FS' AND is_active = true LIMIT 1`,
+      [batchId],
+    )).rows[0];
+    if (linkRow) {
+      const succSched = await checkRoute(adminC, 'PATCH', `/api/operations/${linkRow.successor_operation_id}/schedule`, {
+        scenario_id: liveScenId,
+        machine_id: mA2Id,
+        planned_start: `${workDay}T11:00:00+05:30`,
+        override_frozen_reason: 'Smoke setup for successor check',
+      });
+      if (succSched.status === 200) {
+        const predMove = await checkRoute(adminC, 'PATCH', `/api/operations/${linkRow.predecessor_operation_id}/schedule`, {
+          scenario_id: liveScenId,
+          machine_id: mA1Id,
+          planned_start: `${workDay}T10:30:00+05:30`,
+          override_frozen_reason: 'Smoke successor violation check',
+        });
+        assert.equal(predMove.status, 409, 'Moving predecessor past successor start must fail with 409 R1a');
+        assert.equal((predMove.json.error as { code?: string })?.code, 'R1a', `Expected R1a code, got ${predMove.text}`);
+      }
+    }
+
+
     // Stuck-job recovery: stale 'running' job is marked 'failed', fresh 'running' job is untouched
     const staleJob = (await query<{ id: string }>(
       `INSERT INTO jobs_queue (job_type, status, payload, started_at, updated_at, created_by, updated_by)

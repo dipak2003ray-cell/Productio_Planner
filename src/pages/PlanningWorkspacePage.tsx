@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext';
 import { VirtualGantt, type GanttBar, type GanttRow } from '../components/VirtualGantt';
 import { Drawer } from '../components/Drawer';
 import { defaultPlanningWindow, formatIstDateTimeShort } from '../shared/planning';
+import type { CreateProposalRequest, JobEnqueueResponse, JobStatusResponse } from '../shared/apiTypes';
 
 type Mode = 'machine' | 'order' | 'division';
 type Pool = 'in_production' | 'yet_to_plan' | 'yet_to_confirm';
@@ -80,7 +81,14 @@ interface ProposalPayload {
 interface FilterPreset {
   id: string;
   name: string;
-  definition: { mode?: Mode; pool?: Pool; showHeld?: boolean; includePlanned?: boolean };
+  definition: {
+    mode?: Mode;
+    pool?: Pool;
+    showHeld?: boolean;
+    includePlanned?: boolean;
+    respectMaterial?: boolean;
+    backward?: boolean;
+  };
 }
 
 export function PlanningWorkspacePage() {
@@ -89,6 +97,8 @@ export function PlanningWorkspacePage() {
   const [mode, setMode] = useState<Mode>('machine');
   const [pool, setPool] = useState<Pool>('yet_to_plan');
   const [showHeld, setShowHeld] = useState(false);
+  const [respectMaterial, setRespectMaterial] = useState(true);
+  const [backward, setBackward] = useState(false);
   const [queueOrder, setQueueOrder] = useState<'constraint_first' | 'most_work' | 'code'>('constraint_first');
   const [includePlanned, setIncludePlanned] = useState(false);
   const [windowFrom, setWindowFrom] = useState(defWin.from);
@@ -139,7 +149,7 @@ export function PlanningWorkspacePage() {
     if (!mid) return;
     try {
       const res = await apiFetch<{ rows: AvailableOp[] }>(
-        `/api/planning/machines/${mid}/available?include_planned=${includePlanned}&show_held=${showHeld}`,
+        `/api/planning/machines/${mid}/available?include_planned=${includePlanned}&respect_material=${respectMaterial}&show_held=${showHeld}`,
       );
       setAvailableOps(res.rows || []);
       setSelectedOpIds(new Set((res.rows || []).filter((r) => !r.held).map((r) => r.operation_id)));
@@ -183,7 +193,7 @@ export function PlanningWorkspacePage() {
 
   useEffect(() => {
     if (selectedMachineId) loadAvailable(selectedMachineId);
-  }, [selectedMachineId, includePlanned, showHeld]);
+  }, [selectedMachineId, includePlanned, respectMaterial, showHeld]);
 
   const markMachine = async (machineId: string, mark: 'saved' | 'skipped' | 'none') => {
     const next = machines
@@ -209,9 +219,10 @@ export function PlanningWorkspacePage() {
 
   const pollProposalJob = async (jobId: string) => {
     for (let i = 0; i < 45; i++) {
-      const job = await apiFetch<{ status: string; result?: { proposal_id?: string }; error_message?: string }>(`/api/jobs/${jobId}`);
-      if (job.status === 'succeeded' && job.result?.proposal_id) {
-        const prop = await apiFetch<ProposalPayload>(`/api/planning/proposals/${job.result.proposal_id}`);
+      const job = await apiFetch<JobStatusResponse>(`/api/jobs/${jobId}`);
+      const proposalId = (job.result as { proposal_id?: string } | null)?.proposal_id;
+      if (job.status === 'succeeded' && proposalId) {
+        const prop = await apiFetch<ProposalPayload>(`/api/planning/proposals/${proposalId}`);
         setProposal(prop);
         return;
       }
@@ -227,11 +238,16 @@ export function PlanningWorkspacePage() {
     setSuggesting(true);
     setProposal(null);
     try {
-      const body =
+      const options = {
+        include_planned: includePlanned,
+        respect_material: respectMaterial,
+        backward,
+      };
+      const body: CreateProposalRequest =
         mode === 'machine'
-          ? { mode: 'machine', machine_id: selectedMachineId, operation_ids: Array.from(selectedOpIds), from: windowFrom, to: windowTo }
-          : { mode, order_nos: Array.from(selectedOrderNos), from: windowFrom, to: windowTo };
-      const res = await apiFetch<{ id?: string; job_id?: string }>('/api/planning/proposals', { method: 'POST', body: JSON.stringify(body) });
+          ? { mode: 'machine', machine_id: selectedMachineId, operation_ids: Array.from(selectedOpIds), from: windowFrom, to: windowTo, options }
+          : { mode, order_nos: Array.from(selectedOrderNos), from: windowFrom, to: windowTo, options };
+      const res = await apiFetch<JobEnqueueResponse>('/api/planning/proposals', { method: 'POST', body: JSON.stringify(body) });
       const jid = res.id || res.job_id || '';
       if (!jid) throw new Error('Proposal job ID missing in response.');
       await pollProposalJob(jid);
@@ -293,7 +309,11 @@ export function PlanningWorkspacePage() {
     try {
       await apiFetch('/api/saved-views', {
         method: 'POST',
-        body: JSON.stringify({ name: presetName.trim(), kind: 'planning_filter', definition: { mode, pool, showHeld, includePlanned } }),
+        body: JSON.stringify({
+          name: presetName.trim(),
+          kind: 'planning_filter',
+          definition: { mode, pool, showHeld, includePlanned, respectMaterial, backward },
+        }),
       });
       setPresetName('');
       setShowSavePreset(false);
@@ -358,6 +378,16 @@ export function PlanningWorkspacePage() {
           Show held
         </label>
 
+        <label className="inline-flex items-center gap-1 cursor-pointer ml-1" title="Filter and wait for available/incoming material (R8)">
+          <input type="checkbox" checked={respectMaterial} onChange={(e) => setRespectMaterial(e.target.checked)} />
+          Respect material
+        </label>
+
+        <label className="inline-flex items-center gap-1 cursor-pointer ml-1" title="Place operations as late as possible before due date minus shipping buffer (Section 30.10 / D75)">
+          <input type="checkbox" checked={backward} onChange={(e) => setBackward(e.target.checked)} />
+          Plan backward from due date
+        </label>
+
         <div className="ml-auto flex items-center gap-2">
           {presets.length > 0 && (
             <select
@@ -369,6 +399,8 @@ export function PlanningWorkspacePage() {
                 if (p.definition.pool) setPool(p.definition.pool);
                 if (typeof p.definition.showHeld === 'boolean') setShowHeld(p.definition.showHeld);
                 if (typeof p.definition.includePlanned === 'boolean') setIncludePlanned(p.definition.includePlanned);
+                if (typeof p.definition.respectMaterial === 'boolean') setRespectMaterial(p.definition.respectMaterial);
+                if (typeof p.definition.backward === 'boolean') setBackward(p.definition.backward);
               }}
               className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
             >

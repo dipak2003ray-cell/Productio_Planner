@@ -1,6 +1,6 @@
 # Production Planner — Implementation Progress
 
-**Current Stage:** Stage 4 — Planning Screens (Complete; Stages 1–3 accepted/complete; Stage 5 NOT started)
+**Current Stage:** Stage 5 — Materials, People & Constraint Control (Complete; Stages 1–4 accepted/complete; Stage 6 NOT started)
 
 ---
 
@@ -10,9 +10,9 @@
 | --- | --- | --- |
 | 1. Foundation | Schema & migrations (4), login & first Admin, 9 roles + RBAC (16), audit log, page frame & visual rules (6, 19), all master screens & Settings (14), blank templates & Go-live import (17.6, 17.7) | **Accepted (GitHub Actions passed; invite email deferred by approval)** |
 | 2. Engine | Pure TS scheduling engine, working calendar math, overlap/SS_FF links, setup families, crew pools, splits, DBR & backward placement, determinism, heuristic + local search | **Accepted (carry-over `R21b` completed & Section 24.8 corrected)** |
-| 3. Orders and planning documents | Sales orders (Regular & Custom), order numbering, order import, routing editor & stage-wise BOM, Plan batches (`R15`), Confirm/Release/Hold/Resume/Cancel, pending flags, A21/A22 hold jobs | **Complete (Section 22.4 extras finished in Stage 4 turn)** |
-| 4. Planning screens | Machine View, Order View, Schedule Board, Planning Workspace, What-If Scenarios, Saved Views | **Complete (Stage 5 not started)** |
-| 5. Materials, people and constraint control | Material Check, Store Issue Queue, Purchase Follow-up, Leave/Pool Adjustments, Constraint & Buffer dashboard, Alerts A01–A23 | Not started |
+| 3. Orders and planning documents | Sales orders (Regular & Custom), order numbering, order import, routing editor & stage-wise BOM, Plan batches (`R15`), Confirm/Release/Hold/Resume/Cancel, pending flags, A21/A22 hold jobs | **Accepted** |
+| 4. Planning screens | Machine View, Order View, Schedule Board, Planning Workspace, What-If Scenarios, Saved Views | **Accepted (CI green)** |
+| 5. Materials, people and constraint control | Material Check (`R8`), Store Issue Queue, Purchase Follow-up, People (skills, pools, shifts, leave, Named mode `R7`, waiting share `T70`), Constraint & Buffer dashboard (`26`), Campaigns (`25.4`), Alerts (`18`) | **Complete (local unit tests pass; DB suites run in GitHub Actions; Stage 6 not started)** |
 | 6. Shop floor and money | Operator My Tasks (EN/HI/BN), Supervisor board, Despatch, Costing & Cash Flow, Finance Close | Not started |
 | 7. Intelligence, hardening and go-live | KPIs, OTIF, Schedule Adherence, Reports, Security & Performance hardening, Cut-over go-live | Not started |
 
@@ -268,6 +268,34 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
   - `src/server/planning/queue.ts` + `src/components/AutoPlanModal.tsx` + `src/pages/PlanningWorkspacePage.tsx`: fixed live-breaking `job_id` vs `id` mismatch on `POST /api/auto-plan` & `POST /api/planning/proposals` and aligned `progress_label`/`elapsed_seconds`/`note`/`toast` fields.
   - `src/server/planning/service.ts`: exposed `holidays` from `buildMachineCalendarMap` into `buildEngineInputForScenario`; returned `note`, `late_orders`, `on_time_pct`, `setup_minutes`, `unscheduled` from `executeAutoPlanComputation`; computed real `utilisation_pct` & `load_by_group` in `generateProposalInDb`; raised `A08` alert on forced proposal save (`R29`); enforced owner/Admin check and post-save modification check (`422 'This save can no longer be undone.'`) in `undoPlanningSaveTx`.
   - `src/server/routes/planning.ts`: fixed `GET /schedule/day-plan` RBAC to `day_plan` (Store access per 16.1); added `requireCapability` on `GET /jobs/:id` & `GET/POST/DELETE /saved-views`; added `writeAuditLog` on `POST /jobs/:id/cancel` & `POST/DELETE /saved-views`; enforced creator/Admin ownership on `GET/PATCH /planning/proposals/:id`; added `GET /planning/session`; validated R7 (skill match, `leaves`, overlap) in `POST /operations/:id/assignments`; computed real `load_pct`, `booked_h`, `free_h`, `next_free_slot`, `downtime_h` in `GET /planning/machines/queue` & `GET /planning/machines/:machineId/available`.
-- **Scope boundary:** Stage 5 (Materials/Store Issue Queue/Purchase Follow-up, Leave/Pool Adjustments, Constraint & Buffer dashboard, Alerts A01–A23) and Stage 6 (Shop floor My Tasks EN/HI/BN, Despatch, Costing) are **NOT started**.
+- **Scope boundary:** Stage 6 (Shop floor My Tasks EN/HI/BN, Despatch, Costing) is **NOT started**.
 
+---
 
+## Stage 5 — Materials, People & Constraint Control (+ Pre-Stage-5 Fixes & Carry-overs)
+
+### Pre-Stage-5 Fixes & Carry-overs
+- **(a) Successor link validation (`R1a–R1f`):** Added exact specification templates (`MOVE_MESSAGES`) and `checkSuccessorLinkViolations()` in `/src/shared/planning.ts`; enforced hard successor checks in `validateAndMoveOperationTx` (`/src/server/planning/service.ts`); covered every link type in `/tests/stage5.control.test.ts` and `R1a` HTTP `409` in `/tests/api.smoke.db.test.ts`.
+- **(b) No overlapping queries on a single `pg` client:** Replaced `Promise.all` on single `pg` clients in `buildMachineCalendarMap`, `buildEngineInputForScenario`, and `compareScenarioWithLive` (`/src/server/planning/service.ts`) with sequential awaits; added a serial mock-client overlap detector in `/tests/stage5.control.test.ts` covering all 6 Stage 4/5 shared DB helpers.
+- **(c) Planning Workspace options:** Exposed `Respect material` and `Plan backward from due date` options in `/src/pages/PlanningWorkspacePage.tsx` and wired them through `/src/server/planning/service.ts` and `/src/server/routes/planning.ts`.
+- **(d) Shared API types:** Added `/src/shared/apiTypes.ts` with shared request/response interfaces.
+- **(e) Client → server route coverage test:** Added a contract test in `/tests/stage5.control.test.ts` that scans client `apiFetch`, `fetch`, and `href="/api/..."` calls against the Express router stack.
+
+### Stage 5 Modules & Screens (Zero Seed Data)
+- **Migration:** `/src/server/db/migrations/005_stage5_materials_people_constraint.sql` — adds `purchase_request_counters`, `purchase_requests`, `ck_material_issues_qty_nonzero` (`qty <> 0`), traceability columns on `material_issues`, `alerts.entity_key` + `ux_alerts_active_type_entity`, `alert_snoozes`, and supporting indexes. Zero seed data.
+- **Pure domain logic:** `/src/shared/stage5.ts` — time-phased material calculation (`R8`), Named mode crew assignment validation (`R7`), crew load waiting share (`T70`), campaign setup rules (`25.4`/`R22`), constraint & buffer zone helpers (`26.2`/`26.6`), and exact Section 18.1 alert templates.
+- **Backend & routes:** `/src/server/stage5/service.ts`, `/src/server/routes/materials.ts`, `/src/server/routes/people.ts`, `/src/server/routes/constraint.ts` (covering `/constraint/*`, `/campaigns/*`, `/alerts/*`), mounted in `/src/server/app.ts` with RBAC, audit logging, and exact validation messages. Updated `GET /orders/:orderNo/view` in `/src/server/routes/planning.ts` to join `batches`.
+- **UI screens:** `/src/pages/MaterialsPage.tsx` (`/materials`), `/src/pages/PeoplePage.tsx` (`/people`), `/src/pages/ConstraintPage.tsx` (`/constraint`), `/src/pages/CampaignsPage.tsx` (`/campaigns`), `/src/components/AlertsDrawer.tsx` (bell icon in top bar), `Group by stage` toggle on `/src/pages/OrderViewPage.tsx`, routes in `/src/App.tsx`, nav links & `G C` shortcut in `/src/components/AppShell.tsx`.
+- **Tests & CI:** Added `/tests/stage5.control.test.ts` (R1a–R1f, single-client overlap guard, route coverage, Class E `T70`/`T72`/`T73`/`T81`, pure `R8`/`R7`/campaigns/constraint/buffers/alerts, and conditional DB suite); updated `/tests/helpers/cleanTestDb.ts`, `/tests/api.smoke.db.test.ts` (Stage 5 routes, RBAC, R1a successor move), and `/.github/workflows/stage1-ci.yml`.
+
+### Real Bugs Caught & Fixed During Verification
+- **`src/server/stage5/service.ts`:** Replaced non-existent `pl.effective_from` with `pl.valid_from DESC NULLS LAST` (matches `001_initial_schema.sql`).
+- **`src/shared/stage5.ts`:** Fixed `validateNamedAssignmentR7` overlap guard (`!(params.ignoreOperationId && b.operation_id === params.ignoreOperationId)` — previously `undefined !== undefined` evaluated to `false` and skipped overlap checks when `ignoreOperationId` was omitted).
+- **`src/pages/PeoplePage.tsx` & `src/pages/ConstraintPage.tsx`:** Fixed 6 dropdown fetches missing the `/masters` prefix (`/api/masters/divisions`, `/skills`, `/employees`, `/calendars`, `/machines`, `/machine-groups`), caught by the new route-coverage test.
+- **`src/engine/scheduler.ts`:** Fixed `planWithDbr()` so when `cm.retreat(firstCOp.start, cbMin)` falls before horizon start (`-Infinity` or `< 0`), the job is marked `bufferPenetrated` instead of being skipped by `!Number.isFinite(tgtEnd)` (caught by `T81`).
+
+### Exact Verification Results (Local)
+- **Full test command (`npx tsx --test --test-concurrency=1` across all 7 test files):** **110 passed, 0 failed, 0 individual tests skipped** across 29 suites.
+  - **Important:** The PostgreSQL integration suites (`stage1.db.test.ts`, `stage3.orders.test.ts` DB suite, `stage4.planning.test.ts` DB suite, `stage5.control.test.ts` DB suite, and `api.smoke.db.test.ts`) were **SKIPPED locally** because `TEST_DATABASE_URL` is not configured in this container. Full DB execution with zero skips is enforced in GitHub Actions (`REQUIRE_DB_TESTS: "1"`).
+- **`compile_applet` (`vite build`) & `lint_applet` (`tsc --noEmit`):** Both succeeded with 0 errors after the final test cast fix.
+- **Stage 6:** NOT started.

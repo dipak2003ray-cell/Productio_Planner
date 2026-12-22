@@ -3,7 +3,10 @@ import { assertSeparateTestDatabase } from '../../src/server/db/pool.js';
 
 const NON_SYSTEM_TABLES = [
   'audit_logs',
+  'alert_snoozes',
   'alerts',
+  'purchase_requests',
+  'purchase_request_counters',
   'planning_saves',
   'proposal_items',
   'proposals',

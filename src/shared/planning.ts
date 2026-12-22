@@ -37,6 +37,22 @@ export const MOVE_MESSAGES = {
     `This operation cannot finish before ${prevOpName} finishes at ${finishTime}.`,
   R1d: (arrivedUnits: number, prevStepName: string, byTime: string, earliestTime: string) =>
     `Only ${arrivedUnits} units of ${prevStepName} will have arrived by ${byTime}. This operation cannot start before ${earliestTime}.`,
+  R1f: (prevOpName: string, finishTime: string) =>
+    `This operation cannot finish before ${prevOpName} finishes at ${finishTime}.`,
+  R1aSucc: (succOpName: string, startTime: string) =>
+    `This operation cannot finish after ${succOpName} starts at ${startTime}.`,
+  R1bSucc: (succOpName: string, startTime: string) =>
+    `This operation cannot start after ${succOpName} starts at ${startTime}.`,
+  R1cSucc: (succOpName: string, finishTime: string) =>
+    `This operation cannot finish after ${succOpName} finishes at ${finishTime}.`,
+  R1dSucc: (arrivedUnits: number, opName: string, succOpName: string, succStartTime: string) =>
+    `Only ${arrivedUnits} units of ${opName} will have arrived before ${succOpName} starts at ${succStartTime}. Move ${succOpName} later or start this operation earlier.`,
+  R1dTailSucc: (succOpName: string, succFinishTime: string) =>
+    `This operation cannot finish after ${succOpName} finishes at ${succFinishTime}.`,
+  R1fSucc: (arrivedUnits: number, opName: string, succOpName: string, succStartTime: string) =>
+    `Only ${arrivedUnits} units of ${opName} will have arrived before ${succOpName} starts at ${succStartTime}. Move ${succOpName} later or start this operation earlier.`,
+  R1fTailSucc: (succOpName: string, succFinishTime: string) =>
+    `This operation cannot finish after ${succOpName} finishes at ${succFinishTime}.`,
   R2: (otherOrderNo: string, machineName: string) =>
     `Overlaps ${otherOrderNo} on ${machineName}. Move that one first or choose another time.`,
   R3: (nextWorkingTime: string) =>
@@ -58,6 +74,120 @@ export interface RuleFailure {
   code: 'R1a' | 'R1b' | 'R1c' | 'R1d' | 'R1f' | 'R2' | 'R3' | 'R5' | 'R7' | 'R8' | 'R9' | 'R18';
   message: string;
   soft: boolean;
+}
+
+export interface SuccessorLinkCheckInput {
+  opName: string;
+  opInputQty: number;
+  plannedStartMs: number;
+  plannedEndMs: number;
+  links: Array<{
+    id: string;
+    succName: string;
+    linkType: string;
+    lagMin: number;
+    transferQty: number | null;
+    transferPct: number | null;
+    ffLagMin: number | null;
+    succStartMs: number | null;
+    succEndMs: number | null;
+  }>;
+}
+
+/**
+ * Pure shared validator for outgoing (successor) links R1a–R1f when moving a predecessor operation.
+ * Returns the first hard violation found (with exact message), or null if all links hold.
+ */
+export function checkSuccessorLinkViolations(input: SuccessorLinkCheckInput): {
+  code: 'R1a' | 'R1b' | 'R1c' | 'R1d' | 'R1f';
+  message: string;
+  successorId: string;
+} | null {
+  const opDurMs = Math.max(60_000, input.plannedEndMs - input.plannedStartMs);
+  const opQty = Math.max(1, input.opInputQty || 1);
+
+  for (const lk of input.links) {
+    const lagMs = Number(lk.lagMin || 0) * 60_000;
+    const sStart = lk.succStartMs;
+    const sEnd = lk.succEndMs;
+
+    if (lk.linkType === 'FS' && sStart !== null) {
+      if (sStart < input.plannedEndMs + lagMs) {
+        return {
+          code: 'R1a',
+          successorId: lk.id,
+          message: MOVE_MESSAGES.R1aSucc(lk.succName, formatIstDateTimeShort(new Date(sStart - lagMs))),
+        };
+      }
+    } else if (lk.linkType === 'SS' && sStart !== null) {
+      if (sStart < input.plannedStartMs + lagMs) {
+        return {
+          code: 'R1b',
+          successorId: lk.id,
+          message: MOVE_MESSAGES.R1bSucc(lk.succName, formatIstDateTimeShort(new Date(sStart - lagMs))),
+        };
+      }
+    } else if (lk.linkType === 'FF' && sEnd !== null) {
+      if (sEnd < input.plannedEndMs + lagMs) {
+        return {
+          code: 'R1c',
+          successorId: lk.id,
+          message: MOVE_MESSAGES.R1cSucc(lk.succName, formatIstDateTimeShort(new Date(sEnd - lagMs))),
+        };
+      }
+    } else if (lk.linkType === 'OVERLAP') {
+      const tQty = lk.transferQty !== null && lk.transferQty > 0
+        ? lk.transferQty
+        : lk.transferPct !== null && lk.transferPct > 0
+          ? (opQty * lk.transferPct) / 100
+          : 1;
+      const frac = Math.min(1, Math.max(0, tQty / opQty));
+      const minSuccStartMs = input.plannedStartMs + frac * opDurMs + lagMs;
+      if (sStart !== null && sStart < minSuccStartMs - 60_000) {
+        const arrived = Math.floor((Math.max(0, sStart - lagMs - input.plannedStartMs) / opDurMs) * opQty);
+        return {
+          code: 'R1d',
+          successorId: lk.id,
+          message: MOVE_MESSAGES.R1dSucc(arrived, input.opName, lk.succName, formatIstDateTimeShort(new Date(sStart))),
+        };
+      }
+      const tailMs = lk.ffLagMin !== null ? Math.ceil(lk.ffLagMin) * 60_000 : lagMs;
+      if (sEnd !== null && sEnd < input.plannedEndMs + tailMs - 60_000) {
+        return {
+          code: 'R1d',
+          successorId: lk.id,
+          message: MOVE_MESSAGES.R1dTailSucc(lk.succName, formatIstDateTimeShort(new Date(sEnd - tailMs))),
+        };
+      }
+    } else if (lk.linkType === 'SS_FF') {
+      const tQty = lk.transferQty !== null && lk.transferQty > 0
+        ? lk.transferQty
+        : lk.transferPct !== null && lk.transferPct > 0
+          ? (opQty * lk.transferPct) / 100
+          : 1;
+      const frac = Math.min(1, Math.max(0, tQty / opQty));
+      const minSuccStartMs = input.plannedStartMs + frac * opDurMs + lagMs;
+      if (sStart !== null && sStart < minSuccStartMs - 60_000) {
+        const arrived = Math.floor((Math.max(0, sStart - lagMs - input.plannedStartMs) / opDurMs) * opQty);
+        return {
+          code: 'R1f',
+          successorId: lk.id,
+          message: MOVE_MESSAGES.R1fSucc(arrived, input.opName, lk.succName, formatIstDateTimeShort(new Date(sStart))),
+        };
+      }
+      if (lk.ffLagMin !== null && sEnd !== null) {
+        const ffMs = Math.ceil(lk.ffLagMin) * 60_000;
+        if (sEnd < input.plannedEndMs + ffMs - 60_000) {
+          return {
+            code: 'R1f',
+            successorId: lk.id,
+            message: MOVE_MESSAGES.R1fTailSucc(lk.succName, formatIstDateTimeShort(new Date(sEnd - ffMs))),
+          };
+        }
+      }
+    }
+  }
+  return null;
 }
 
 /**

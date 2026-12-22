@@ -30,6 +30,7 @@ import { HttpError, getLiveScenarioId, getNumberSetting, getBooleanSetting } fro
 import { toIstDateOnly, formatIstShortDate } from '../../shared/orders.js';
 import {
   MOVE_MESSAGES,
+  checkSuccessorLinkViolations,
   computeShiftTargets,
   formatIstDateTimeShort,
   formatWhyHere,
@@ -209,70 +210,69 @@ export async function buildMachineCalendarMap(
   const endDateMs = baseDateMs + (horizonDays + 2) * 86_400_000;
   const endDateOnly = toIstDateOnly(new Date(endDateMs));
 
-  const [rawSettings, mRes, shRes, brRes, holRes, dtRes, exRes] = await Promise.all([
-    loadSettingsMap(runner),
-    runner.query<{
-      id: string;
-      code: string;
-      name: string;
-      machine_group_id: string;
-      machine_group_code: string;
-      machine_group_name: string;
-      department_id: string | null;
-      department_name: string | null;
-      calendar_id: string;
-      speed_factor: string;
-      oee_pct: string;
-      status: string;
-    }>(
-      `SELECT m.id, m.code, m.name, m.machine_group_id,
-              mg.code AS machine_group_code, mg.name AS machine_group_name,
-              m.department_id, d.name AS department_name,
-              m.calendar_id, m.speed_factor, m.oee_pct, m.status
-         FROM machines m
-         JOIN machine_groups mg ON mg.id = m.machine_group_id
-         LEFT JOIN departments d ON d.id = m.department_id
-        WHERE m.is_active = true
-          ${machineIds && machineIds.length > 0 ? 'AND m.id = ANY($1::uuid[])' : ''}
-        ORDER BY mg.code, m.code`,
-      machineIds && machineIds.length > 0 ? [machineIds] : [],
-    ),
-    runner.query<{ id: string; calendar_id: string; shift_code: string; weekday: number; start_time: string; end_time: string }>(
-      `SELECT id, calendar_id, shift_code, weekday, start_time::text, end_time::text FROM shifts WHERE is_active = true`,
-    ),
-    runner.query<{ shift_id: string; start_time: string; end_time: string; is_paid: boolean }>(
-      `SELECT shift_id, break_start::text AS start_time, break_end::text AS end_time, paid AS is_paid
-         FROM shift_breaks
-        WHERE is_active = true
-        ORDER BY break_start`,
-    ),
-    runner.query<{ calendar_id: string | null; holiday_date: Date | string }>(
-      `SELECT calendar_id, holiday_date FROM holidays WHERE is_active = true`,
-    ),
-    runner.query<{ id: string; machine_id: string; reason: string; start_time: Date; end_time: Date; note: string | null }>(
-      `SELECT id, machine_id, reason, start_at AS start_time, end_at AS end_time, note
-         FROM machine_downtime
-        WHERE is_active = true AND end_at >= $1 AND start_at <= $2
-        ORDER BY start_at`,
-      [new Date(baseDateMs).toISOString(), new Date(endDateMs).toISOString()],
-    ),
-    runner.query<{
-      machine_id: string | null;
-      machine_group_id: string | null;
-      exception_date: Date | string;
-      exception_type: string;
-      start_time: string;
-      end_time: string;
-    }>(
-      `SELECT machine_id, machine_group_id, exception_date, exception_type,
-              start_time::text AS start_time, end_time::text AS end_time
-         FROM calendar_exceptions
-        WHERE is_active = true
-          AND exception_date >= $1::date
-          AND exception_date <= $2::date`,
-      [baseDate, endDateOnly],
-    ),
-  ]);
+  // Sequential awaits so a single pg.PoolClient never runs overlapping queries.
+  const rawSettings = await loadSettingsMap(runner);
+  const mRes = await runner.query<{
+    id: string;
+    code: string;
+    name: string;
+    machine_group_id: string;
+    machine_group_code: string;
+    machine_group_name: string;
+    department_id: string | null;
+    department_name: string | null;
+    calendar_id: string;
+    speed_factor: string;
+    oee_pct: string;
+    status: string;
+  }>(
+    `SELECT m.id, m.code, m.name, m.machine_group_id,
+            mg.code AS machine_group_code, mg.name AS machine_group_name,
+            m.department_id, d.name AS department_name,
+            m.calendar_id, m.speed_factor, m.oee_pct, m.status
+       FROM machines m
+       JOIN machine_groups mg ON mg.id = m.machine_group_id
+       LEFT JOIN departments d ON d.id = m.department_id
+      WHERE m.is_active = true
+        ${machineIds && machineIds.length > 0 ? 'AND m.id = ANY($1::uuid[])' : ''}
+      ORDER BY mg.code, m.code`,
+    machineIds && machineIds.length > 0 ? [machineIds] : [],
+  );
+  const shRes = await runner.query<{ id: string; calendar_id: string; shift_code: string; weekday: number; start_time: string; end_time: string }>(
+    `SELECT id, calendar_id, shift_code, weekday, start_time::text, end_time::text FROM shifts WHERE is_active = true`,
+  );
+  const brRes = await runner.query<{ shift_id: string; start_time: string; end_time: string; is_paid: boolean }>(
+    `SELECT shift_id, break_start::text AS start_time, break_end::text AS end_time, paid AS is_paid
+       FROM shift_breaks
+      WHERE is_active = true
+      ORDER BY break_start`,
+  );
+  const holRes = await runner.query<{ calendar_id: string | null; holiday_date: Date | string }>(
+    `SELECT calendar_id, holiday_date FROM holidays WHERE is_active = true`,
+  );
+  const dtRes = await runner.query<{ id: string; machine_id: string; reason: string; start_time: Date; end_time: Date; note: string | null }>(
+    `SELECT id, machine_id, reason, start_at AS start_time, end_at AS end_time, note
+       FROM machine_downtime
+      WHERE is_active = true AND end_at >= $1 AND start_at <= $2
+      ORDER BY start_at`,
+    [new Date(baseDateMs).toISOString(), new Date(endDateMs).toISOString()],
+  );
+  const exRes = await runner.query<{
+    machine_id: string | null;
+    machine_group_id: string | null;
+    exception_date: Date | string;
+    exception_type: string;
+    start_time: string;
+    end_time: string;
+  }>(
+    `SELECT machine_id, machine_group_id, exception_date, exception_type,
+            start_time::text AS start_time, end_time::text AS end_time
+       FROM calendar_exceptions
+      WHERE is_active = true
+        AND exception_date >= $1::date
+        AND exception_date <= $2::date`,
+    [baseDate, endDateOnly],
+  );
 
   const pinnedConstraintKey = getPinnedConstraintKey(rawSettings);
 
@@ -498,6 +498,7 @@ export async function validateAndMoveOperationTx(
     planned_minutes: number;
     setup_applied_min: number;
     waiting_min: number;
+    input_qty: string;
     operators_needed: number;
     crew_json: unknown;
     status: string;
@@ -515,7 +516,7 @@ export async function validateAndMoveOperationTx(
   }>(
     `SELECT op.id, op.batch_id, op.step_code, op.name, op.machine_group_id,
             mg.name AS needed_group_name,
-            op.planned_minutes, op.setup_applied_min, op.waiting_min,
+            op.planned_minutes, op.setup_applied_min, op.waiting_min, op.input_qty,
             op.operators_needed, op.crew_json, op.status, op.actual_start,
             o.id AS order_id, j.id AS job_id, o.order_no, o.status AS order_status, op.updated_at,
             os.id AS prev_sched_id, os.machine_id AS prev_machine_id,
@@ -711,10 +712,51 @@ export async function validateAndMoveOperationTx(
       if (lk.link_type === 'SS_FF' && lk.ff_lag_min !== null) {
         const minEndMs = predEndMs + Math.ceil(Number(lk.ff_lag_min)) * 60_000;
         if (plannedEnd.getTime() < minEndMs - 60_000) {
-          throw new HttpError(409, 'R1c', MOVE_MESSAGES.R1c(lk.pred_name, formatIstDateTimeShort(new Date(minEndMs))));
+          throw new HttpError(409, 'R1f', MOVE_MESSAGES.R1f(lk.pred_name, formatIstDateTimeShort(new Date(minEndMs))));
         }
       }
     }
+  }
+
+  // R1a–R1f successor links: a move must not break any link to a following operation.
+  const succRes = await client.query<{
+    id: string;
+    name: string;
+    link_type: string;
+    lag_min: number;
+    transfer_qty: string | null;
+    transfer_pct: string | null;
+    ff_lag_min: string | null;
+    planned_start: Date | null;
+    planned_end: Date | null;
+  }>(
+    `SELECT s.id, s.name, olk.link_type, olk.lag_min, olk.transfer_qty, olk.transfer_pct, olk.ff_lag_min,
+            ss.planned_start, ss.planned_end
+       FROM operation_links olk
+       JOIN operations s ON s.id = olk.successor_operation_id
+       LEFT JOIN operation_schedules ss ON ss.operation_id = s.id AND ss.scenario_id = $2 AND ss.is_active = true
+      WHERE olk.predecessor_operation_id = $1 AND olk.is_active = true AND s.is_active = true`,
+    [op.id, params.scenarioId],
+  );
+  const succViolation = checkSuccessorLinkViolations({
+    opName: op.name,
+    opInputQty: Math.max(1, Number(op.input_qty || 1)),
+    plannedStartMs: plannedStart.getTime(),
+    plannedEndMs: plannedEnd.getTime(),
+    links: succRes.rows.map((s) => ({
+      id: s.id,
+      succName: s.name,
+      linkType: s.link_type,
+      lagMin: Number(s.lag_min || 0),
+      transferQty: s.transfer_qty !== null ? Number(s.transfer_qty) : null,
+      transferPct: s.transfer_pct !== null ? Number(s.transfer_pct) : null,
+      ffLagMin: s.ff_lag_min !== null ? Number(s.ff_lag_min) : null,
+      succStartMs: s.planned_start ? new Date(s.planned_start).getTime() : null,
+      succEndMs: s.planned_end ? new Date(s.planned_end).getTime() : null,
+    })),
+  });
+  if (succViolation) {
+    throw new HttpError(409, succViolation.code, succViolation.message);
   }
 
   // Soft rules R7 & R8
@@ -753,26 +795,7 @@ export async function validateAndMoveOperationTx(
     throw new HttpError(409, warnings[0].code, warnings[0].message, { soft: true, warnings });
   }
 
-  // Check downstream links that now violate R1 (Order View Plan tab red outline notice)
-  const succRes = await client.query<{ id: string; name: string; link_type: string; lag_min: number; planned_start: Date | null }>(
-    `SELECT s.id, s.name, olk.link_type, olk.lag_min, ss.planned_start
-       FROM operation_links olk
-       JOIN operations s ON s.id = olk.successor_operation_id
-       LEFT JOIN operation_schedules ss ON ss.operation_id = s.id AND ss.scenario_id = $2 AND ss.is_active = true
-      WHERE olk.predecessor_operation_id = $1 AND olk.is_active = true AND s.is_active = true`,
-    [op.id, params.scenarioId],
-  );
   const downstreamViolations: string[] = [];
-  for (const s of succRes.rows) {
-    if (!s.planned_start) continue;
-    const lagMs = Number(s.lag_min || 0) * 60_000;
-    const sStartMs = new Date(s.planned_start).getTime();
-    if (s.link_type === 'FS' && sStartMs < plannedEnd.getTime() + lagMs) {
-      downstreamViolations.push(s.id);
-    } else if (s.link_type === 'SS' && sStartMs < plannedStart.getTime() + lagMs) {
-      downstreamViolations.push(s.id);
-    }
-  }
 
   if (!params.dryRun) {
     if (op.prev_sched_id) {
@@ -846,83 +869,82 @@ export async function buildEngineInputForScenario(
   const { machinesRaw, shiftsDef, holidays, downtimeRows } = await buildMachineCalendarMap(runner, baseDate, horizonDays);
   const machineNameById = new Map(machinesRaw.map((m) => [m.id, m.name]));
 
-  const [skRes, poolRes, opsRes, linksRes, stockRes, poRes] = await Promise.all([
-    runner.query<{ id: string; code: string }>(`SELECT id, code FROM skills WHERE is_active = true`),
-    runner.query<{ skill_id: string; shift_code: string; headcount: number }>(`SELECT skill_id, shift_code, headcount FROM skill_pool_headcounts WHERE is_active = true`),
-    runner.query<{
-      op_id: string;
-      batch_id: string;
-      batch_code: string;
-      batch_qty: string;
-      batch_due: Date | string;
-      step_code: string;
-      routing_seq: number;
-      op_name: string;
-      machine_group_id: string;
-      planned_minutes: number;
-      setup_applied_min: number;
-      setup_family: string | null;
-      input_qty: string;
-      output_qty: string;
-      status: string;
-      order_id: string;
-      order_no: string;
-      order_priority: string;
-      customer_id: string;
-      customer_priority: string | null;
-      confirmed_at: Date | null;
-      item_id: string;
-      machine_id: string | null;
-      planned_start: Date | null;
-      planned_end: Date | null;
-      locked: boolean | null;
-    }>(
-      `SELECT op.id AS op_id, b.id AS batch_id, b.batch_code, b.qty AS batch_qty, b.due_date AS batch_due,
-              op.step_code, op.routing_seq, op.name AS op_name, op.machine_group_id,
-              op.planned_minutes, op.setup_applied_min, op.setup_family,
-              op.input_qty, op.output_qty, op.status,
-              o.id AS order_id, o.order_no, o.priority AS order_priority,
-              o.customer_id, c.priority_class AS customer_priority, o.confirmed_at,
-              ol.item_id,
-              os.machine_id, os.planned_start, os.planned_end, os.locked
-         FROM operations op
-         JOIN batches b ON b.id = op.batch_id
-         JOIN jobs j ON j.id = b.job_id
-         JOIN order_lines ol ON ol.id = j.order_line_id
-         JOIN orders o ON o.id = ol.order_id
-         JOIN customers c ON c.id = o.customer_id
-         LEFT JOIN operation_schedules os ON os.operation_id = op.id AND os.scenario_id = $1 AND os.is_active = true
-        WHERE op.is_active = true AND b.is_active = true AND o.is_active = true
-          AND op.status <> 'Cancelled'
-          AND o.status IN ('Confirmed', 'Released', 'In production')`,
-      [scenarioId],
-    ),
-    runner.query<{
-      batch_id: string;
-      pred_id: string;
-      succ_id: string;
-      link_type: string;
-      lag_min: number;
-      transfer_qty: string | null;
-      transfer_pct: string | null;
-      ff_lag_min: string | null;
-      release_set_qty: string | null;
-    }>(
-      `SELECT batch_id, predecessor_operation_id AS pred_id, successor_operation_id AS succ_id,
-              link_type, lag_min, transfer_qty, transfer_pct, ff_lag_min, release_set_qty
-         FROM operation_links WHERE is_active = true`,
-    ),
-    runner.query<{ item_id: string; code: string; on_hand: string }>(
-      `SELECT sb.item_id, i.code, SUM(sb.on_hand_qty)::text AS on_hand
-         FROM stock_balances sb JOIN items i ON i.id = sb.item_id
-        WHERE sb.is_active = true GROUP BY sb.item_id, i.code`,
-    ),
-    runner.query<{ code: string; qty: string; expected_date: Date | string }>(
-      `SELECT i.code, pr.qty, pr.expected_date
-         FROM purchase_receipts_expected pr JOIN items i ON i.id = pr.item_id
-        WHERE pr.is_active = true AND pr.status = 'Open'`,
-    ),
-  ]);
+  // Sequential awaits so a single pg.PoolClient never runs overlapping queries.
+  const skRes = await runner.query<{ id: string; code: string }>(`SELECT id, code FROM skills WHERE is_active = true`);
+  const poolRes = await runner.query<{ skill_id: string; shift_code: string; headcount: number }>(`SELECT skill_id, shift_code, headcount FROM skill_pool_headcounts WHERE is_active = true`);
+  const opsRes = await runner.query<{
+    op_id: string;
+    batch_id: string;
+    batch_code: string;
+    batch_qty: string;
+    batch_due: Date | string;
+    step_code: string;
+    routing_seq: number;
+    op_name: string;
+    machine_group_id: string;
+    planned_minutes: number;
+    setup_applied_min: number;
+    setup_family: string | null;
+    input_qty: string;
+    output_qty: string;
+    status: string;
+    order_id: string;
+    order_no: string;
+    order_priority: string;
+    customer_id: string;
+    customer_priority: string | null;
+    confirmed_at: Date | null;
+    item_id: string;
+    machine_id: string | null;
+    planned_start: Date | null;
+    planned_end: Date | null;
+    locked: boolean | null;
+  }>(
+    `SELECT op.id AS op_id, b.id AS batch_id, b.batch_code, b.qty AS batch_qty, b.due_date AS batch_due,
+            op.step_code, op.routing_seq, op.name AS op_name, op.machine_group_id,
+            op.planned_minutes, op.setup_applied_min, op.setup_family,
+            op.input_qty, op.output_qty, op.status,
+            o.id AS order_id, o.order_no, o.priority AS order_priority,
+            o.customer_id, c.priority_class AS customer_priority, o.confirmed_at,
+            ol.item_id,
+            os.machine_id, os.planned_start, os.planned_end, os.locked
+       FROM operations op
+       JOIN batches b ON b.id = op.batch_id
+       JOIN jobs j ON j.id = b.job_id
+       JOIN order_lines ol ON ol.id = j.order_line_id
+       JOIN orders o ON o.id = ol.order_id
+       JOIN customers c ON c.id = o.customer_id
+       LEFT JOIN operation_schedules os ON os.operation_id = op.id AND os.scenario_id = $1 AND os.is_active = true
+      WHERE op.is_active = true AND b.is_active = true AND o.is_active = true
+        AND op.status <> 'Cancelled'
+        AND o.status IN ('Confirmed', 'Released', 'In production')`,
+    [scenarioId],
+  );
+  const linksRes = await runner.query<{
+    batch_id: string;
+    pred_id: string;
+    succ_id: string;
+    link_type: string;
+    lag_min: number;
+    transfer_qty: string | null;
+    transfer_pct: string | null;
+    ff_lag_min: string | null;
+    release_set_qty: string | null;
+  }>(
+    `SELECT batch_id, predecessor_operation_id AS pred_id, successor_operation_id AS succ_id,
+            link_type, lag_min, transfer_qty, transfer_pct, ff_lag_min, release_set_qty
+       FROM operation_links WHERE is_active = true`,
+  );
+  const stockRes = await runner.query<{ item_id: string; code: string; on_hand: string }>(
+    `SELECT sb.item_id, i.code, SUM(sb.on_hand_qty)::text AS on_hand
+       FROM stock_balances sb JOIN items i ON i.id = sb.item_id
+      WHERE sb.is_active = true GROUP BY sb.item_id, i.code`,
+  );
+  const poRes = await runner.query<{ code: string; qty: string; expected_date: Date | string }>(
+    `SELECT i.code, pr.qty, pr.expected_date
+       FROM purchase_receipts_expected pr JOIN items i ON i.id = pr.item_id
+      WHERE pr.is_active = true AND pr.status = 'Open'`,
+  );
 
   const machines: MachineInput[] = machinesRaw.map((m) => ({
     id: m.id,
@@ -1459,6 +1481,37 @@ export async function generateProposalInDb(
     busyByMachine.get(e.machine_id)!.push([new Date(e.planned_start).getTime(), new Date(e.planned_end).getTime()]);
   }
 
+  // Respect material option (Section 30.8): compute earliest material ready ms per op
+  const respectMaterial = params.options.respect_material !== false;
+  const backwardPlacement = Boolean(params.options.backward);
+  const matReadyByOp = new Map<string, { readyMs: number; waitItem: string | null }>();
+  if (respectMaterial && candRes.rows.length > 0) {
+    const shortRes = await query<{
+      op_id: string;
+      item_name: string;
+      expected_date: Date | string | null;
+    }>(
+      `SELECT op.id AS op_id, i.name AS item_name,
+              (SELECT MIN(pr.expected_date) FROM purchase_receipts_expected pr
+                WHERE pr.item_id = mr.rm_item_id AND pr.status = 'Open' AND pr.is_active = true) AS expected_date
+         FROM operations op
+         JOIN material_requirements mr ON mr.batch_id = op.batch_id AND mr.step_code = op.step_code AND mr.is_active = true
+         JOIN items i ON i.id = mr.rm_item_id
+        WHERE op.id = ANY($1::uuid[]) AND mr.status = 'Short'`,
+      [candRes.rows.map((r) => r.id)],
+    );
+    for (const sr of shortRes.rows) {
+      if (sr.expected_date) {
+        const dtStr = typeof sr.expected_date === 'string' ? sr.expected_date.slice(0, 10) : toIstDateOnly(sr.expected_date);
+        const readyMs = Date.parse(`${dtStr}T08:00:00+05:30`);
+        const prev = matReadyByOp.get(sr.op_id);
+        if (!prev || readyMs > prev.readyMs) {
+          matReadyByOp.set(sr.op_id, { readyMs, waitItem: sr.item_name });
+        }
+      }
+    }
+  }
+
   // Campaign-aware sequencing (T54)
   const seqRes = sequenceMachineCandidates(
     candRes.rows.map((r) => ({
@@ -1471,7 +1524,7 @@ export async function generateProposalInDb(
       duration_min: Math.max(15, r.planned_minutes - r.setup_applied_min),
       setup_min: Math.max(0, r.setup_applied_min),
       repeat_setup_min: Math.max(0, Math.floor(r.setup_applied_min / 2)),
-      ready_from_ms: Math.max(windowStartMs, Date.now()),
+      ready_from_ms: Math.max(windowStartMs, Date.now(), matReadyByOp.get(r.id)?.readyMs || 0),
     })),
     settings.campaignWindowDays,
     Math.max(windowStartMs, Date.now()),
@@ -1494,6 +1547,7 @@ export async function generateProposalInDb(
   const notPlaced: Array<{ operation_id: string; reason: string }> = [];
   const baseDateMs = Date.parse(`${params.windowFrom}T00:00:00+05:30`);
   let totalMin = 0;
+  const earliestAllowedMs = snapToMinutes(new Date(Math.max(windowStartMs, Date.now())), settings.snapMinutes, 'ceil').getTime();
 
   for (let i = 0; i < seqRes.ordered.length; i++) {
     const c = seqRes.ordered[i];
@@ -1506,26 +1560,56 @@ export async function generateProposalInDb(
     const targetMach = machList[0];
     const busy = busyByMachine.get(targetMach.id) || [];
     const durMin = Math.max(15, row.planned_minutes || 15);
-    let cursorMs = snapToMinutes(new Date(Math.max(windowStartMs, Date.now())), settings.snapMinutes, 'ceil').getTime();
+    const matWait = matReadyByOp.get(row.id);
+    const floorStartMs = Math.max(earliestAllowedMs, matWait?.readyMs || 0);
     const cal = calendars.get(targetMach.id);
+    const hasCal = Boolean(cal && cal.workingMinutes(0, 30 * 1440) > 0);
+    const dueEndMs = Date.parse(`${c.due_date}T23:59:00+05:30`);
 
-    // Find first non-overlapping slot
-    let placedStartMs = cursorMs;
-    let placedEndMs = cursorMs + durMin * 60_000;
-    for (let guard = 0; guard < 100; guard++) {
-      if (cal && cal.workingMinutes(0, 30 * 1440) > 0) {
-        const nw = cal.nextWork(toMin(new Date(placedStartMs), baseDateMs));
-        if (Number.isFinite(nw)) {
-          placedStartMs = fromMin(nw, baseDateMs).getTime();
-          const em = cal.advance(nw, durMin);
-          if (Number.isFinite(em)) placedEndMs = fromMin(em, baseDateMs).getTime();
+    let placedStartMs = floorStartMs;
+    let placedEndMs = floorStartMs + durMin * 60_000;
+    let placed = false;
+
+    if (backwardPlacement && cal && hasCal) {
+      // Backward placement (Section 30.10 / D75): target end = due date minus shipping buffer
+      const shipBufMin = Math.max(0, Math.round((settings.shippingBufferHours || 16) * 60));
+      let targetEndMin = cal.retreat(toMin(new Date(dueEndMs), baseDateMs), shipBufMin);
+      if (!Number.isFinite(targetEndMin)) targetEndMin = toMin(new Date(dueEndMs), baseDateMs);
+      for (let guard = 0; guard < 100; guard++) {
+        const sMin = cal.retreat(targetEndMin, durMin);
+        if (!Number.isFinite(sMin)) break;
+        const candStart = fromMin(sMin, baseDateMs).getTime();
+        const candEnd = fromMin(targetEndMin, baseDateMs).getTime();
+        if (candStart < floorStartMs) break;
+        const hit = busy.find(([a, b]) => candStart < b && candEnd > a);
+        if (!hit) {
+          placedStartMs = candStart;
+          placedEndMs = candEnd;
+          placed = true;
+          break;
         }
-      } else {
-        placedEndMs = placedStartMs + durMin * 60_000;
+        targetEndMin = toMin(new Date(hit[0]), baseDateMs);
       }
-      const hit = busy.find(([a, b]) => placedStartMs < b && placedEndMs > a);
-      if (!hit) break;
-      placedStartMs = hit[1];
+    }
+
+    if (!placed) {
+      // Forward placement fallback (or default forward mode)
+      placedStartMs = floorStartMs;
+      for (let guard = 0; guard < 100; guard++) {
+        if (hasCal && cal) {
+          const nw = cal.nextWork(toMin(new Date(placedStartMs), baseDateMs));
+          if (Number.isFinite(nw)) {
+            placedStartMs = fromMin(nw, baseDateMs).getTime();
+            const em = cal.advance(nw, durMin);
+            if (Number.isFinite(em)) placedEndMs = fromMin(em, baseDateMs).getTime();
+          }
+        } else {
+          placedEndMs = placedStartMs + durMin * 60_000;
+        }
+        const hit = busy.find(([a, b]) => placedStartMs < b && placedEndMs > a);
+        if (!hit) break;
+        placedStartMs = hit[1];
+      }
     }
 
     if (placedStartMs > windowEndMs) {
@@ -1536,8 +1620,16 @@ export async function generateProposalInDb(
     busy.push([placedStartMs, placedEndMs]);
     busyByMachine.set(targetMach.id, busy);
     totalMin += durMin;
-    const dueEndMs = Date.parse(`${c.due_date}T23:59:00+05:30`);
     const late = placedEndMs > dueEndMs;
+    const whyText = matWait?.waitItem
+      ? formatWhyHere({
+          position: i + 1,
+          total: seqRes.ordered.length,
+          dueDate: c.due_date,
+          waitingForMaterial: matWait.waitItem,
+          startTimeStr: formatIstDateTimeShort(new Date(placedStartMs)),
+        })
+      : seqRes.whyByOpId[row.id] || formatWhyHere({ position: i + 1, total: seqRes.ordered.length, dueDate: c.due_date });
     items.push({
       operation_id: row.id,
       order_no: row.order_no,
@@ -1545,7 +1637,7 @@ export async function generateProposalInDb(
       machine_id: targetMach.id,
       planned_start: new Date(placedStartMs).toISOString(),
       planned_end: new Date(placedEndMs).toISOString(),
-      why_text: seqRes.whyByOpId[row.id] || formatWhyHere({ position: i + 1, total: seqRes.ordered.length, dueDate: c.due_date }),
+      why_text: backwardPlacement && placed ? `${whyText} (placed backward from due date)` : whyText,
       sequence: i + 1,
       late,
       zone: late ? 'Red' : 'Green',
@@ -1927,10 +2019,9 @@ export async function compareScenarioWithLive(scenarioId: string, runner: DbRunn
     [liveId, scenarioId],
   );
 
-  const [liveSum, scenSum] = await Promise.all([
-    recalculateLiveSchedule(liveId, 'move', runner),
-    recalculateLiveSchedule(scenarioId, 'move', runner),
-  ]);
+  // Sequential awaits so a single pg.PoolClient never runs overlapping queries.
+  const liveSum = await recalculateLiveSchedule(liveId, 'move', runner);
+  const scenSum = await recalculateLiveSchedule(scenarioId, 'move', runner);
 
   return {
     live_summary: liveSum,
