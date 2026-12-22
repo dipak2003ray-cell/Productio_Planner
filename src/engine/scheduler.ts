@@ -1443,11 +1443,70 @@ export function planWithDbr(input: ScheduleInput, options: PlanOptions = {}): Db
     notBefore[j.id] = gates[j.id] ?? 0;
   }
 
+  // R21b: Operators holding the constraint's skill go to constraint operations first.
+  // Pre-schedule drum jobs alone so non-drum jobs never steal constraint-skilled crew,
+  // then pin those constraint ops while planning all jobs (if validation stays clean).
+  const drumIdSet = new Set(drumOrder);
+  const drumOnlyInput: ScheduleInput = {
+    ...input,
+    orders: input.orders.filter((o) => drumIdSet.has(o.orderLine)),
+  };
+  const baseFixedOps = options.fixedOps ?? [];
+  const baseFixedKeys = new Set(baseFixedOps.map((f) => `${f.jobId}|${f.opNo}`));
+  const r21bFixed: FixedOperation[] = [...baseFixedOps];
+  if (drumJobs.length > 0 && nonDrumJobs.length > 0) {
+    const drumOnly = plan(drumOnlyInput, {
+      ...options,
+      fixedOps: baseFixedOps.filter((f) => drumIdSet.has(f.jobId)),
+      jobOrderOverride: drumOrder,
+      notBefore,
+      protectConstraintCrewGroup: null,
+    });
+    for (const j of drumOnly.jobs) {
+      for (const [opNoStr, op] of Object.entries(j.ops)) {
+        const opNo = Number(opNoStr);
+        if (
+          j.steps[opNo]?.group === constraintGroup &&
+          op.start !== null &&
+          op.end !== null &&
+          Number.isFinite(op.start) &&
+          Number.isFinite(op.end) &&
+          op.machineIds.length === 1 &&
+          !op.parts &&
+          !baseFixedKeys.has(`${j.id}|${opNo}`)
+        ) {
+          r21bFixed.push({
+            jobId: j.id,
+            opNo,
+            machineId: op.machineIds[0],
+            start: op.start,
+            end: op.end,
+            setup: op.setup,
+            qty: op.qty,
+            status: 'Scheduled',
+          });
+        }
+      }
+    }
+  }
+
+  let effectiveFixedOps = r21bFixed;
   let currentPlan = plan(input, {
     ...options,
+    fixedOps: effectiveFixedOps,
     jobOrderOverride: [...drumOrder, ...nonDrumJobs.map((j) => j.id)],
     notBefore,
   });
+  if (currentPlan.validationIssues.length > 0 && effectiveFixedOps.length > baseFixedOps.length) {
+    // Fallback cleanly to drumOrder-first without pinning if upstream contention conflicted.
+    effectiveFixedOps = baseFixedOps;
+    currentPlan = plan(input, {
+      ...options,
+      fixedOps: effectiveFixedOps,
+      jobOrderOverride: [...drumOrder, ...nonDrumJobs.map((j) => j.id)],
+      notBefore,
+    });
+  }
 
   let feedbackIterations = 0;
   const maxFeedback = 3;
@@ -1546,6 +1605,7 @@ export function planWithDbr(input: ScheduleInput, options: PlanOptions = {}): Db
 
     currentPlan = plan(input, {
       ...options,
+      fixedOps: effectiveFixedOps,
       jobOrderOverride: [...drumOrder, ...nonDrumJobs.map((j) => j.id)],
       notBefore,
       opNotBefore,

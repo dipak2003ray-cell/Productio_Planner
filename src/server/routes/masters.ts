@@ -31,6 +31,7 @@ import {
 } from '../../shared/constants.js';
 import { generateBlankTemplateBuffer, IMPORT_TEMPLATES } from '../import/templates.js';
 import { processGoLiveImport } from '../import/importer.js';
+import { clearAutoBomPendingIfValid, clearAutoRoutePendingIfValid, lineHasStartedOperations } from '../orders/service.js';
 
 export const mastersRouter = Router();
 
@@ -1382,7 +1383,7 @@ mastersRouter.get('/routings/:ownerType/:ownerId', async (req, res, next) => {
       res.status(422).json({ error: { code: 'validation_error', message: 'Invalid owner type.' } });
       return;
     }
-    const cap = ownerType === 'Template' ? 'masters_templates' : 'masters_commercial';
+    const cap = ownerType === 'Template' ? 'masters_templates' : ownerType === 'OrderLine' ? 'custom_routing_bom' : 'masters_commercial';
     if (!canView(req.user!.role, cap)) {
       res.status(403).json({ error: { code: 'forbidden', message: `Your role (${req.user!.role}) does not have permission for this action.` } });
       return;
@@ -1410,9 +1411,13 @@ mastersRouter.put('/routings/:ownerType/:ownerId', async (req, res, next) => {
       res.status(422).json({ error: { code: 'validation_error', message: 'Invalid owner type.' } });
       return;
     }
-    const cap = ownerType === 'Template' ? 'masters_templates' : 'masters_commercial';
+    const cap = ownerType === 'Template' ? 'masters_templates' : ownerType === 'OrderLine' ? 'custom_routing_bom' : 'masters_commercial';
     if (!canEdit(req.user!.role, cap)) {
       res.status(403).json({ error: { code: 'forbidden', message: `Your role (${req.user!.role}) does not have permission for this action.` } });
+      return;
+    }
+    if (ownerType === 'OrderLine' && await lineHasStartedOperations({ query }, ownerId)) {
+      res.status(409).json({ error: { code: 'routing_locked', message: 'Cannot change routing because production has already started on this line.' } });
       return;
     }
     const steps = (req.body?.steps || []) as RoutingStepInput[];
@@ -1485,28 +1490,51 @@ mastersRouter.put('/routings/:ownerType/:ownerId', async (req, res, next) => {
       }
 
       await writeAuditLog({ userId: req.user!.id, entity: 'routing', entityId: `${ownerType}:${ownerId}`, action: 'Update', after: { steps: enrichedSteps.length, links: links.length } }, client);
+      if (ownerType === 'OrderLine') {
+        await clearAutoRoutePendingIfValid(client, ownerId, req.user!.id);
+      }
     });
     res.json({ ok: true });
   } catch (err) { next(err); }
 });
 
-mastersRouter.get('/boms/:ownerType/:ownerId', requireCapability('masters_commercial', 'view'), async (req, res, next) => {
+mastersRouter.get('/boms/:ownerType/:ownerId', async (req, res, next) => {
   try {
+    const ownerType = String(req.params.ownerType);
+    if (!['Item', 'OrderLine'].includes(ownerType)) {
+      res.status(422).json({ error: { code: 'validation_error', message: 'Invalid owner type.' } });
+      return;
+    }
+    const cap = ownerType === 'OrderLine' ? 'custom_routing_bom' : 'masters_commercial';
+    if (!canView(req.user!.role, cap)) {
+      res.status(403).json({ error: { code: 'forbidden', message: `Your role (${req.user!.role}) does not have permission for this action.` } });
+      return;
+    }
     const r = await query(
       `SELECT b.*, i.code AS material_code, i.name AS material_name, i.uom AS material_uom
          FROM bom_lines b
          JOIN items i ON i.id = b.material_item_id
         WHERE b.owner_type = $1 AND b.owner_id = $2 AND b.is_active = true
         ORDER BY b.step_code, i.code`,
-      [req.params.ownerType, req.params.ownerId],
+      [ownerType, req.params.ownerId],
     );
     res.json({ items: r.rows });
   } catch (err) { next(err); }
 });
 
-mastersRouter.put('/boms/:ownerType/:ownerId', requireCapability('masters_commercial', 'edit'), async (req, res, next) => {
+mastersRouter.put('/boms/:ownerType/:ownerId', async (req, res, next) => {
   try {
-    const { ownerType, ownerId } = req.params;
+    const ownerType = String(req.params.ownerType);
+    const ownerId = String(req.params.ownerId);
+    if (!['Item', 'OrderLine'].includes(ownerType)) {
+      res.status(422).json({ error: { code: 'validation_error', message: 'Invalid owner type.' } });
+      return;
+    }
+    const cap = ownerType === 'OrderLine' ? 'custom_routing_bom' : 'masters_commercial';
+    if (!canEdit(req.user!.role, cap)) {
+      res.status(403).json({ error: { code: 'forbidden', message: `Your role (${req.user!.role}) does not have permission for this action.` } });
+      return;
+    }
     const lines = (req.body?.lines || []) as BomLineInput[];
     const [steps, links] = await Promise.all([
       query<{ step_code: string; output_item_id: string | null }>(`SELECT step_code, output_item_id FROM routing_steps WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`, [ownerType, ownerId]),
@@ -1532,6 +1560,9 @@ mastersRouter.put('/boms/:ownerType/:ownerId', requireCapability('masters_commer
         );
       }
       await writeAuditLog({ userId: req.user!.id, entity: 'bom', entityId: `${ownerType}:${ownerId}`, action: 'Update', after: { lines: lines.length } }, client);
+      if (ownerType === 'OrderLine') {
+        await clearAutoBomPendingIfValid(client, ownerId, req.user!.id);
+      }
     });
     res.json({ ok: true });
   } catch (err) { next(err); }

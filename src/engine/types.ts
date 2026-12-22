@@ -276,6 +276,8 @@ export interface PlanOptions {
   nowMin?: number;
   /** Optional R9/R10 fixed (frozen, locked, running, completed) operations pinned before scheduling. */
   fixedOps?: FixedOperation[];
+  /** Optional R21b: reserve operators with this constraint group's skill for constraint ops before non-constraint ops. */
+  protectConstraintCrewGroup?: string | null;
 }
 
 export interface FixedOperation {

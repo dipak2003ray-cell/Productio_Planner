@@ -976,4 +976,76 @@ describe('Stage 2 audit verification (determinism & non-dataset rules)', () => {
     const bgIssues = validatePlan(badGroupInput, bgCalMap, bgTampered);
     assert.ok(bgIssues.some((i) => i.rule === 'R5'), 'Expected R5 group mismatch violation');
   });
+
+  it('R21b: assigns operators holding the constraint skill to constraint operations first', () => {
+    const r21bInput = makeMiniInput({
+      calendar: {
+        baseDate: '2027-03-01',
+        horizonDays: 5,
+        shifts: [{ code: 'SHIFT1', startMin: 360, endMin: 840, breaks: [], weekdays: [0, 1, 2, 3, 4] }],
+        holidays: [],
+        downtime: [],
+      },
+      pinnedConstraintGroup: 'BEND',
+      machines: [
+        { id: 'B-1', group: 'BEND', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+        { id: 'P-1', group: 'PREP', activeShifts: ['SHIFT1'], oee: 1, speedFactor: 1, status: 'Available' },
+      ],
+      skills: [{ skill: 'SHARED', capacityByShift: { SHIFT1: 1 } }],
+      routing: [
+        {
+          productId: 'DRUM_ITEM',
+          opNo: 10,
+          name: 'Constraint Bend',
+          group: 'BEND',
+          eligibleMachines: ['B-1'],
+          setupMin: 0,
+          repeatSetupMin: 0,
+          runMinPerUnit: 2,
+          yieldPct: 1,
+          predecessors: [],
+          relation: 'Start',
+        },
+        {
+          productId: 'NON_DRUM_ITEM',
+          opNo: 10,
+          name: 'Non-constraint Prep',
+          group: 'PREP',
+          eligibleMachines: ['P-1'],
+          setupMin: 0,
+          repeatSetupMin: 0,
+          runMinPerUnit: 2,
+          yieldPct: 1,
+          predecessors: [],
+          relation: 'Start',
+        },
+      ],
+      crew: [
+        { productId: 'DRUM_ITEM', opNo: 10, skill: 'SHARED', role: 'Operator', count: 1 },
+        { productId: 'NON_DRUM_ITEM', opNo: 10, skill: 'SHARED', role: 'Operator', count: 1 },
+      ],
+      orders: [
+        // Higher customer priority and earlier due date, but NOT on the constraint.
+        { orderLine: 'NON-DRUM', orderId: 'NON-DRUM', customer: 'VIP', productId: 'NON_DRUM_ITEM', qty: 60, dueDay: 0, priority: 'A' },
+        // Lower priority and later due date, but runs on the constraint group BEND.
+        { orderLine: 'DRUM', orderId: 'DRUM', customer: 'STD', productId: 'DRUM_ITEM', qty: 60, dueDay: 4, priority: 'C' },
+      ],
+    });
+
+    // Under plain plan() (R14), VIP NON-DRUM grabs the single SHARED operator first (360..480).
+    const plain = plan(r21bInput);
+    assert.equal(plain.jobs.find((j) => j.id === 'NON-DRUM')!.ops[10].start, 360);
+    assert.equal(plain.jobs.find((j) => j.id === 'DRUM')!.ops[10].start, 480);
+
+    // Under planWithDbr() (R21b), DRUM's constraint op gets the SHARED operator first (360..480),
+    // and NON-DRUM is pushed to 480..600.
+    const dbr = planWithDbr(r21bInput);
+    assert.equal(dbr.constraintGroup, 'BEND');
+    assert.deepEqual(dbr.validationIssues, []);
+    const drumOp = dbr.jobs.find((j) => j.id === 'DRUM')!.ops[10];
+    const nonDrumOp = dbr.jobs.find((j) => j.id === 'NON-DRUM')!.ops[10];
+    assert.equal(drumOp.start, 360);
+    assert.equal(drumOp.end, 480);
+    assert.ok(nonDrumOp.start! >= 480, `Expected NON-DRUM to wait for SHARED operator until >= 480, got ${nonDrumOp.start}`);
+  });
 });

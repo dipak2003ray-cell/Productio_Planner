@@ -1,6 +1,6 @@
 # Production Planner — Implementation Progress
 
-**Current Stage:** Stage 2 — Scheduler Engine (Complete; Stage 1 accepted with invite email deferred by user approval; Stage 3 NOT started)
+**Current Stage:** Stage 3 — Orders and Planning Documents (Complete; Stages 1 & 2 accepted; Stage 4 NOT started)
 
 ---
 
@@ -9,8 +9,8 @@
 | Stage | Scope | Status |
 | --- | --- | --- |
 | 1. Foundation | Schema & migrations (4), login & first Admin, 9 roles + RBAC (16), audit log, page frame & visual rules (6, 19), all master screens & Settings (14), blank templates & Go-live import (17.6, 17.7) | **Accepted (GitHub Actions passed; invite email deferred by approval)** |
-| 2. Engine | Pure TS scheduling engine, working calendar math, overlap/SS_FF links, setup families, crew pools, splits, DBR & backward placement, determinism, heuristic + local search | **Complete (all 28 Class A + 5 additional engine tests + TRACE pass; Stage 3 not started)** |
-| 3. Orders and planning documents | Sales Orders, Order Lines, Delivery Plans, Hold/Resume/Cancel, Batches, Snapshots at Release | Not started |
+| 2. Engine | Pure TS scheduling engine, working calendar math, overlap/SS_FF links, setup families, crew pools, splits, DBR & backward placement, determinism, heuristic + local search | **Accepted (carry-over `R21b` completed & Section 24.8 corrected)** |
+| 3. Orders and planning documents | Sales orders (Regular & Custom), order numbering, order import, routing editor & stage-wise BOM, Plan batches (`R15`), Confirm/Release/Hold/Resume/Cancel, pending flags, A21/A22 hold jobs | **Complete (Stage 4 not started)** |
 | 4. Planning screens | Machine View, Order View, Schedule Board, Planning Workspace, What-If Scenarios, Saved Views | Not started |
 | 5. Materials, people and constraint control | Material Check, Store Issue Queue, Purchase Follow-up, Leave/Pool Adjustments, Constraint & Buffer dashboard, Alerts A01–A23 | Not started |
 | 6. Shop floor and money | Operator My Tasks (EN/HI/BN), Supervisor board, Despatch, Costing & Cash Flow, Finance Close | Not started |
@@ -179,14 +179,45 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
   - **Run labels:** Tagged `planRun.label` as `'dbr'` in `planWithDbr()` and `'local_search'` in `runLocalSearch()`.
 
 ### Stage 2 Audit — Rule Status Summary (R1a–R32)
-- **Working in `src/engine/`:** `R1a`, `R1b`, `R1c`, `R1d`, `R1e`, `R1f`, `R2`, `R3`, `R4`, `R5`, `R6`, `R7` (Pool mode), `R8` (engine `matReady`), `R9`, `R10`, `R11`, `R12`, `R13` (calendar-min approx matching prototype), `R14`, `R16`, `R18`, `R19`, `R20`, `R21a/c/d`, `R22`, `R23`, `R24`, `R25`, `R26`, `R31`, `R32`.
-- **Partial / Stage 2 Scope Boundaries:**
-  - `R7` Named mode (individual shifts/leave/min_skill_level): Stage 5.
-  - `R8` full time-phased `needed_by` table/queue UI: Stage 5.
-  - `R13` working-hours + Short/understaffed/Red-zone integration: Stages 3–5.
-  - `R21b` separate op-level crew pass: currently drum jobs book crew before non-drum jobs.
-- **Missing / Later Stages or Overrides:** `R15` (Stage 3), `R17` (Stages 3–6), `R27–R30` (Stage 4), `CP-SAT` (not built; `solver_enabled = false` override).
+- **Working in `src/engine/`:** `R1a`, `R1b`, `R1c`, `R1d`, `R1e`, `R1f`, `R2`, `R3`, `R4`, `R5`, `R6`, `R7` (Pool mode), `R8` (engine `matReady`), `R9`, `R10`, `R11`, `R12`, `R13` (calendar-min approx matching prototype), `R14`, `R16`, `R18`, `R19`, `R20`, `R21a/b/c/d`, `R22`, `R23`, `R24`, `R25`, `R26`, `R31`, `R32`.
+- **Stage 2 Carry-overs Completed:**
+  - **`R21b`:** Operators holding the constraint group's skill are now assigned to constraint operations before non-constraint operations in `planWithDbr()` via `protectConstraintCrewGroup` (pre-schedules constraint ops, pins them as `r21bFixed`, preserves `effectiveFixedOps` across feedback iterations, and falls back cleanly on conflict). Proven by `R21b: assigns operators holding the constraint skill to constraint operations first` in `tests/stage2.engine.test.ts`.
+  - **Section 24.8 (`suggestMaterialSplits`):** Re-read Section 24.8 directly; it already requires **both** parts (`goodFinal` and `rest`) to meet `min_split_lot_qty` (25) and `min_batch_qty` (`R15`). Updated `suggestMaterialSplits()` to accept optional `minBatchQtyByProduct` and enforce `Math.max(minLot, minBatch)` on both parts. Removed the previous false conflict note.
+- **Partial / Missing Rules (with Target Stage):**
+  - `R7` Named mode (individual shifts/leave/min_skill_level): **Stage 5**.
+  - `R8` full time-phased `needed_by` table/queue UI: **Stage 5**.
+  - `R13` working-hours + Short/understaffed/Red-zone integration: **Stages 4–5**.
+  - `R15` (minimum batch qty): **Working in Stage 3** (`validateBatches`, single-batch exemption).
+  - `R17` (actual progress / despatch / closing rules): **Stage 6**.
+  - `R27–R30` (Planning Workspace proposal/accept/undo rules): **Stage 4**.
+  - `CP-SAT`: **Not built** (`solver_enabled = false` override).
 
 ### Spec / Test Discrepancies Flagged (No Expected Values Changed)
 - **T03 (`08_planner_tests.py`):** Expected value is **Tuesday 10:00** (120 min Mon + 120 min Tue = 240 min), whereas spec v1.3 prose had a typo saying `09:00`. Kept `08_planner_tests.py` expected value `Tuesday 10:00`.
-- **Section 24.8 vs R32 / T78 (File 03 Finding 19):** Section 24.8 prose says the remainder must be at least as large as the part that can start, whereas R32 / T78 expect `good_final >= min_split_lot_qty` (25) and `rest >= min_split_lot_qty` (`556` and `44`). Engine follows R32 / T78 and prototype; wording remains open for user confirmation.
+- **Section 24.8:** Confirmed aligned with `R32` and `T78` — no discrepancy exists (both parts must meet `min_split_lot_qty` and `min_batch_qty`).
+
+---
+
+## Stage 3 — Orders and Planning Documents
+
+### Modules & Changes
+- **Migration (zero seed data):** `/src/server/db/migrations/002_stage3_orders.sql` — adds `order_number_counters`, `orders` hold/earliest columns + `'Ready to despatch'` status, `order_lines` pending-since/material-shortage-expected columns, and `material_requirements.supply`, `from_step_code`, `'From step'` status.
+- **Pure domain logic:** `/src/shared/orders.ts` — `canTransitionOrderStatus`, `validateHoldRequest` (`T52`), `derivePlanState`, `formatHoldChipText`, `generateBatches` & `validateBatches` (`T35`, `R15`), `computeQuantityFlow` (`24.2`/`D31`), `computeMaterialRequirementQty` (`24.3`), `validateOrderImportRow` (`10.3`), `formatOrderNumber`.
+- **Server service & routes:**
+  - `/src/server/orders/service.ts` — atomic order numbering (never reused after Draft delete), routing/BOM ownership resolution (`Regular` vs `Custom`), `syncOrderLineArtifacts` (jobs, batches, snapshots, unstarted ops/links, material requirements), `clearAutoRoutePendingIfValid` / `clearAutoBomPendingIfValid` (`T47`), `confirmOrderTx` (`T46`), `releaseOrderTx` (`T48`/`T61`), `holdOrderTx` / `updateHoldTx` / `resumeOrderTx` / `cancelOrderTx` (`T49`/`T52`), `runHoldAutoExpiryJob` (`A21`/`T50`), `runHoldEndingSoonAlertJob` (`A22`/`T51`), `checkEarliestDateForOrder` (dry run via Stage 2 engine, never saves), `saveOrderBatchesTx`.
+  - `/src/server/routes/orders.ts` — path-scoped `/orders` & `/order-lines` middleware (`requireAuth`, `requireCsrf`), full RBAC (`Section 16.1`), audit logging, order CRUD, lifecycle endpoints, bulk actions (`T62`), batch plan endpoints, copy routing/BOM endpoints (with `orderNo` ownership check), flags endpoints with exact auto-flag refusal messages, and Excel order import (`template.xlsx`, `check` with 5 MB + macro scan, `commit`, `errors.xlsx`).
+  - `/src/server/routes/masters.ts` — enforces `custom_routing_bom` for `OrderLine` routings/BOMs, blocks edits once production started, and fires `T47` auto-flag clearing hooks on save.
+  - `/server.ts` — schedules `runHoldAutoExpiryJob` & `runHoldEndingSoonAlertJob` safely every 15 minutes when `DATABASE_URL` is configured.
+- **UI screens:**
+  - `/src/pages/OrdersPage.tsx` (`/orders/list`), `/src/pages/OrderFormPage.tsx` (`/orders/new`, `/orders/:orderNo/edit`), `/src/components/OrderModals.tsx` (`BomEditorDrawer`, `PlanBatchesModal`, `HoldOrderModal`, `FlagsDrawer`, `OrderImportModal`).
+  - Reuses `RoutingEditorDrawer` from `/src/pages/MastersPages.tsx` (updated to check `custom_routing_bom` when `ownerType === 'OrderLine'`).
+  - Wired into `/src/App.tsx` and `/src/components/AppShell.tsx` (Orders nav item, global search link for orders, footer label `Stage 3 · Orders`).
+- **Scope boundaries kept:** No seed data; Despatch belongs to **Stage 6**; Planning Workspace (`/planning`) belongs to **Stage 4**.
+
+### Stage 3 Tests & Exact Counts
+- **`tests/stage3.orders.test.ts`:**
+  - **Pure unit & engine tests (always run):** **10 passed, 0 failed, 0 skipped** — covers `T27`, `T28`, `T29`, `T35` (`R15`), `T52`, status transitions (`5.1`/`30.3`), `24.2`/`D31` worked example (`250 → 258, 261, 266; 547.96 kg`), `10.3` order import validation, plan state/order numbering, and all 9 roles across Stage 3 capabilities.
+  - **Database integration suite (4 tests: numbering, `T46`/`T47`, `T48`/`T61`, `T49`/`T50`/`T51`, `T62`, executed inside rolled-back transactions):** Skipped locally only because `TEST_DATABASE_URL` is not injected in the command shell; enforced in GitHub Actions with `REQUIRE_DB_TESTS: "1"` and zero-skip check.
+- **Combined local run (`stage1.unit`, `stage2.engine`, `stage3.orders`):** **72 passed, 0 failed** (1 DB suite skipped locally due to unset `TEST_DATABASE_URL`).
+- **Deferred Class E tests:** None among `T27–T29`, `T35`, `T46–T52`, `T61–T62` — all implemented and covered in Stage 3.
+- **CI (`.github/workflows/stage1-ci.yml`):** Updated to run `tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts tests/stage3.orders.test.ts` with `--test-concurrency=1`, `REQUIRE_DB_TESTS: "1"`, and failing if any test or suite skips.

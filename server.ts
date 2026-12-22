@@ -7,6 +7,7 @@ import { createApiApp } from './src/server/app.js';
 import { isDatabaseConfigured } from './src/server/db/pool.js';
 import { runMigrations } from './src/server/db/migrate.js';
 import { ensureEnvAdminUser } from './src/server/auth/routes.js';
+import { runHoldAutoExpiryJob, runHoldEndingSoonAlertJob } from './src/server/orders/service.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,6 +25,16 @@ async function startServer() {
         console.log(JSON.stringify({ level: 'info', msg: `Applied migrations: ${applied.join(', ')}` }));
       }
       await ensureEnvAdminUser();
+      const runHoldChecks = async () => {
+        try {
+          await runHoldAutoExpiryJob();
+          await runHoldEndingSoonAlertJob();
+        } catch (err) {
+          console.error(JSON.stringify({ level: 'error', msg: 'Hold background job failed', detail: err instanceof Error ? err.message : String(err) }));
+        }
+      };
+      setTimeout(runHoldChecks, 15_000).unref();
+      setInterval(runHoldChecks, 15 * 60_000).unref();
     } catch (err) {
       console.error(
         JSON.stringify({

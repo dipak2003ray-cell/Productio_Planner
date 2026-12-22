@@ -154,7 +154,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           setQueryText('');
                           if (group === 'machines') navigate('/masters/machines');
                           else if (group === 'items') navigate('/masters/items');
-                          else navigate('/');
+                          else if (group === 'orders') navigate(`/orders/${encodeURIComponent(hit.code)}/edit`);
+                          else navigate('/orders/list');
                         }}
                         className="w-full text-left px-2 py-1 rounded hover:bg-[var(--muted-bg)] flex items-center justify-between cursor-pointer"
                       >
@@ -257,6 +258,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Link to="/" className={navLinkClass('/')} title="Dashboard">
               <LayoutDashboard className="w-4 h-4 shrink-0" />
               {!collapsed && <span>Dashboard</span>}
+            </Link>
+          )}
+          {canView('order_view') && (
+            <Link to="/orders/list" className={navLinkClass('/orders/list')} title="Orders">
+              <ClipboardList className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Orders</span>}
             </Link>
           )}
           {canView('masters_plant') && (
@@ -377,7 +384,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               <div className="mt-1 flex items-center gap-1.5">
                 <Sliders className="w-3 h-3" />
-                <span>Stage 1 · Foundation</span>
+                <span>Stage 3 · Orders</span>
               </div>
             </div>
           )}

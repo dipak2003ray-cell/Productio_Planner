@@ -94,6 +94,7 @@ export function suggestSplits(
 export function suggestMaterialSplits(
   input: ScheduleInput,
   baseResult?: PlanResult,
+  minBatchQtyByProduct?: Record<string, number>,
 ): MaterialSplitSuggestion[] {
   const minLot = input.settings.minSplitLotQty;
   const base = baseResult ?? plan(input);
@@ -101,6 +102,8 @@ export function suggestMaterialSplits(
 
   const sortedJobs = [...base.jobs].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   for (const j of sortedJobs) {
+    const minBatch = minBatchQtyByProduct?.[j.productId] ?? 0;
+    const requiredPartMin = Math.max(minLot, minBatch);
     for (const opNo of topoSort(j.steps)) {
       const s = j.steps[opNo];
       const o = j.ops[opNo];
@@ -117,7 +120,7 @@ export function suggestMaterialSplits(
       const goodAfterStep = Math.floor(aUnits * s.yieldPct + EPS);
       const goodFinal = Math.floor(aUnits / s.factor + EPS);
       const rest = Math.trunc(j.qty) - goodFinal;
-      if (goodFinal < minLot || rest < minLot) continue;
+      if (goodFinal < requiredPartMin || rest < requiredPartMin) continue;
 
       const splitPlan = plan(input, { matSplits: { [j.id]: [goodFinal, rest] } });
       const partJobs = splitPlan.jobs.filter((x) => x.id === `${j.id}A` || x.id === `${j.id}B`);

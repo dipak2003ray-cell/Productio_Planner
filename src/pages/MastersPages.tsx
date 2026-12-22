@@ -268,7 +268,9 @@ export function RoutingEditorDrawer({
   onSaved: () => void;
 }) {
   const { canEdit, showToast } = useAuth();
-  const editable = canEdit(ownerType === 'Template' ? 'masters_templates' : 'masters_commercial');
+  const editable = canEdit(
+    ownerType === 'Template' ? 'masters_templates' : ownerType === 'OrderLine' ? 'custom_routing_bom' : 'masters_commercial',
+  );
 
   const [steps, setSteps] = useState<StepDraft[]>([]);
   const [links, setLinks] = useState<LinkDraft[]>([]);

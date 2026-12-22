@@ -5,6 +5,7 @@ import { authRouter } from './auth/routes.js';
 import { rateLimitMiddleware } from './auth/middleware.js';
 import { adminRouter } from './routes/admin.js';
 import { mastersRouter } from './routes/masters.js';
+import { ordersRouter } from './routes/orders.js';
 
 export function isBlockedDocsPath(rawUrl: string): boolean {
   const withoutQuery = rawUrl.split('?')[0]?.split('#')[0] || '';
@@ -78,6 +79,7 @@ export function createApiApp(): express.Express {
   app.use('/api/auth', authRouter);
   app.use('/api', adminRouter);
   app.use('/api/masters', mastersRouter);
+  app.use('/api', ordersRouter);
 
   // API 404
   app.use('/api', (_req, res) => {
