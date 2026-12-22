@@ -17,13 +17,16 @@ export {
   ENGINE_VERSION,
   buildJobs,
   buildPlanRun,
+  buildR17Summary,
   canonicalJson,
+  computeBatchAtRiskR13,
   computeBufferZones,
   computeGroupLoad,
   computeInputHash,
   computeWaitingPenalty,
   topoSort,
 } from './model.js';
+export type { R13BatchInput, R13Result, R17TriggerPayload } from './model.js';
 
 export {
   computeObjective,

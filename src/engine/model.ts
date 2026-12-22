@@ -511,3 +511,90 @@ export function buildPlanRun(
     note: 'no random numbers; every sort ends with stable keys',
   };
 }
+
+/**
+ * R13 (Section 5.4): A batch is At risk if it is NOT late AND any of:
+ * - planned finish is within at_risk_buffer_hours working hours before due end
+ * - any material requirement is Short
+ * - any operation has fewer operators than needed
+ * - batch is in the Red buffer zone (R26)
+ */
+export interface R13BatchInput {
+  isLate: boolean;
+  plannedFinishMin: number | null;
+  dueEndMin: number;
+  atRiskBufferHours: number;
+  /** Working minutes between planned finish and due end (if available); falls back to elapsed minutes. */
+  workingMinutesToDue?: number | null;
+  hasShortMaterial: boolean;
+  hasUnderstaffedOp: boolean;
+  bufferZone: 'Green' | 'Yellow' | 'Red' | null;
+}
+
+export interface R13Result {
+  atRisk: boolean;
+  reasons: ('buffer_window' | 'short_material' | 'understaffed' | 'red_buffer_zone')[];
+}
+
+export function computeBatchAtRiskR13(input: R13BatchInput): R13Result {
+  if (input.isLate) return { atRisk: false, reasons: [] };
+  const reasons: R13Result['reasons'] = [];
+  const riskMin = Math.max(0, input.atRiskBufferHours) * 60;
+  if (input.plannedFinishMin !== null && Number.isFinite(input.plannedFinishMin)) {
+    const gapMin =
+      input.workingMinutesToDue !== null && input.workingMinutesToDue !== undefined
+        ? input.workingMinutesToDue
+        : input.dueEndMin - input.plannedFinishMin;
+    if (gapMin >= 0 && gapMin < riskMin) reasons.push('buffer_window');
+  }
+  if (input.hasShortMaterial) reasons.push('short_material');
+  if (input.hasUnderstaffedOp) reasons.push('understaffed');
+  if (input.bufferZone === 'Red') reasons.push('red_buffer_zone');
+  return { atRisk: reasons.length > 0, reasons };
+}
+
+/**
+ * R17 (Section 5.4): Deterministic predicted-status rollup across batches/jobs/orders
+ * triggered after moves, locks, assignments, downtime, leaves, stock, progress, or saves.
+ */
+export interface R17TriggerPayload {
+  trigger:
+    | 'move'
+    | 'lock'
+    | 'assignment'
+    | 'downtime'
+    | 'leave'
+    | 'stock'
+    | 'progress'
+    | 'order_change'
+    | 'batch_change'
+    | 'flag_change'
+    | 'proposal_save'
+    | 'auto_plan'
+    | 'publish';
+  computedAt: string;
+  lateBatches: number;
+  atRiskBatches: number;
+  redZoneBatches: number;
+  shortMaterialOps: number;
+  understaffedOps: number;
+}
+
+export function buildR17Summary(
+  trigger: R17TriggerPayload['trigger'],
+  batches: Array<{ isLate: boolean; r13: R13Result; bufferZone: 'Green' | 'Yellow' | 'Red' | null }>,
+  shortMaterialOps: number,
+  understaffedOps: number,
+  now: Date = new Date(),
+): R17TriggerPayload {
+  return {
+    trigger,
+    computedAt: now.toISOString(),
+    lateBatches: batches.filter((b) => b.isLate).length,
+    atRiskBatches: batches.filter((b) => !b.isLate && b.r13.atRisk).length,
+    redZoneBatches: batches.filter((b) => b.bufferZone === 'Red').length,
+    shortMaterialOps,
+    understaffedOps,
+  };
+}
+

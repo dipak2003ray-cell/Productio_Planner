@@ -377,7 +377,10 @@ mastersRouter.get('/items', requireCapability('masters_commercial', 'view'), asy
       `SELECT i.id, i.code, i.name, i.item_type, i.division_id, d.name AS division_name,
               i.product_family, i.uom, i.std_cost_paise, i.lead_time_buffer_min, i.min_batch_qty, i.is_active,
               EXISTS (SELECT 1 FROM routing_steps rs WHERE rs.owner_type = 'Item' AND rs.owner_id = i.id AND rs.is_active = true) AS has_routing,
-              EXISTS (SELECT 1 FROM bom_lines bl WHERE bl.owner_type = 'Item' AND bl.owner_id = i.id AND bl.is_active = true) AS has_bom
+              EXISTS (SELECT 1 FROM bom_lines bl WHERE bl.owner_type = 'Item' AND bl.owner_id = i.id AND bl.is_active = true) AS has_bom,
+              (SELECT COUNT(*)::int FROM routing_steps rs WHERE rs.owner_type = 'Item' AND rs.owner_id = i.id AND rs.is_active = true) AS routing_step_count,
+              (SELECT ROUND(COALESCE(SUM(rs.setup_min + rs.run_min_per_unit), 0) / 60.0, 2)::float8 FROM routing_steps rs WHERE rs.owner_type = 'Item' AND rs.owner_id = i.id AND rs.is_active = true) AS routing_est_hours,
+              (SELECT COUNT(*)::int FROM bom_lines bl WHERE bl.owner_type = 'Item' AND bl.owner_id = i.id AND bl.is_active = true) AS bom_line_count
          FROM items i
          LEFT JOIN divisions d ON d.id = i.division_id
         WHERE ($1::boolean OR i.is_active = true)
@@ -1356,6 +1359,88 @@ mastersRouter.post('/routing-templates/:id/toggle-active', requireCapability('ma
     if (!r.rows[0]) { res.status(404).json({ error: { code: 'not_found', message: 'Routing template not found.' } }); return; }
     await writeAuditLog({ userId: req.user!.id, entity: 'routing_template', entityId: String(req.params.id), action: nextActive ? 'Update' : 'Delete', after: r.rows[0] });
     res.json({ item: r.rows[0] });
+  } catch (err) { next(err); }
+});
+
+mastersRouter.post('/routing-templates/from-routing', requireCapability('masters_templates', 'edit'), async (req, res, next) => {
+  try {
+    const parsed = z.object({
+      code: z.string().trim().min(1).max(30),
+      name: z.string().trim().min(1).max(120),
+      steps: z.array(z.any()),
+      links: z.array(z.any()),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({ error: { code: 'validation_error', message: 'Code, name, steps, and links are required.' } });
+      return;
+    }
+    const groupsRes = await query<{ id: string; name: string; avail: number }>(
+      `SELECT mg.id, mg.name,
+              (SELECT COUNT(*)::int FROM machines m WHERE m.machine_group_id = mg.id AND m.is_active = true AND m.status = 'Available') AS avail
+         FROM machine_groups mg WHERE mg.is_active = true`,
+    );
+    const gMap = new Map(groupsRes.rows.map((g) => [g.id, g]));
+    const steps = (parsed.data.steps as RoutingStepInput[]).map((s) => {
+      const g = s.machine_group_id ? gMap.get(s.machine_group_id) : undefined;
+      return {
+        ...s,
+        step_code: formatCodeUpper(s.step_code || ''),
+        machine_group_name: g?.name || s.machine_group_name,
+        machine_group_available_count: g ? g.avail : 0,
+      };
+    });
+    const links = parsed.data.links as RoutingLinkInput[];
+    const errs = validateRouting(steps, links);
+    if (errs.length > 0) {
+      res.status(422).json({ error: { code: 'routing_invalid', message: errs[0].message, details: errs } });
+      return;
+    }
+    const tpl = await withTransaction(async (client) => {
+      const created = await client.query(
+        `INSERT INTO routing_templates (code, name, created_by, updated_by) VALUES ($1, $2, $3, $3) RETURNING *`,
+        [formatCodeUpper(parsed.data.code), parsed.data.name, req.user!.id],
+      );
+      const tid = created.rows[0].id as string;
+      for (const s of steps) {
+        const firstOp = s.crew.find((c) => c.role === 'Operator');
+        const opCount = s.crew.filter((c) => c.role === 'Operator').reduce((acc, c) => acc + c.count, 0);
+        await client.query(
+          `INSERT INTO routing_steps (owner_type, owner_id, step_code, seq, name, machine_group_id, setup_min, repeat_setup_min, setup_family, run_min_per_unit, skill_id, min_skill_level, operators_needed, yield_pct, output_item_id, created_by, updated_by)
+           VALUES ('Template', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)`,
+          [
+            tid, s.step_code, s.seq, s.name, s.machine_group_id,
+            s.setup_min, s.repeat_setup_min, s.setup_family || null, s.run_min_per_unit,
+            firstOp?.skill_id || null, firstOp?.min_skill_level || 1, opCount, s.yield_pct,
+            s.output_item_id || null, req.user!.id,
+          ],
+        );
+        for (const c of s.crew) {
+          await client.query(
+            `INSERT INTO step_crew (owner_type, owner_id, step_code, skill_id, role, count, min_skill_level, created_by, updated_by)
+             VALUES ('Template', $1, $2, $3, $4, $5, $6, $7, $7)`,
+            [tid, s.step_code, c.skill_id, c.role, c.count, c.min_skill_level || 1, req.user!.id],
+          );
+        }
+      }
+      for (const l of links) {
+        await client.query(
+          `INSERT INTO routing_links (owner_type, owner_id, predecessor_step, successor_step, link_type, lag_min, lag_basis, transfer_mode, transfer_qty, transfer_pct, ff_lag_min, release_set_qty, qty_ratio, created_by, updated_by)
+           VALUES ('Template', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $13)`,
+          [
+            tid, formatCodeUpper(l.predecessor_step), formatCodeUpper(l.successor_step),
+            (LINK_TYPES as readonly string[]).includes(l.link_type) ? l.link_type : 'FS',
+            l.lag_min || 0,
+            (LAG_BASES as readonly string[]).includes(l.lag_basis) ? l.lag_basis : 'Working',
+            l.transfer_mode && (TRANSFER_MODES as readonly string[]).includes(l.transfer_mode) ? l.transfer_mode : null,
+            l.transfer_qty ?? null, l.transfer_pct ?? null, l.ff_lag_min ?? null,
+            l.release_set_qty ?? null, l.qty_ratio || 1, req.user!.id,
+          ],
+        );
+      }
+      await writeAuditLog({ userId: req.user!.id, entity: 'routing_template', entityId: tid, action: 'Create', after: { code: created.rows[0].code, name: created.rows[0].name, steps: steps.length, links: links.length } }, client);
+      return created.rows[0];
+    });
+    res.status(201).json({ item: tpl });
   } catch (err) { next(err); }
 });
 

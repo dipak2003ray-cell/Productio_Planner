@@ -1,15 +1,19 @@
 import { useEffect, useState } from 'react';
 import { Plus, Trash2, Upload, Download, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { Drawer } from './Drawer';
-import { apiFetch, downloadWithAuth, formatIstDateTime } from '../lib/api';
+import { apiFetch, ApiError, downloadWithAuth, formatIstDateTime } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import {
+  computeBomInfoWarnings,
+  computeQuantityFlow,
   formatIstShortDate,
   generateBatches,
+  toIstDateOnly,
   validateBatches,
   type BatchDraft,
   type DeliveryMode,
 } from '../shared/orders';
+import { validateBom } from '../shared/validators';
 
 interface ItemLite {
   id: string;
@@ -17,6 +21,7 @@ interface ItemLite {
   name: string;
   item_type: string;
   uom: string;
+  std_cost_paise?: number;
 }
 
 interface BomRowDraft {
@@ -33,6 +38,7 @@ export function BomEditorDrawer({
   open,
   ownerType,
   ownerId,
+  itemId,
   orderNo,
   title,
   onClose,
@@ -41,6 +47,7 @@ export function BomEditorDrawer({
   open: boolean;
   ownerType: 'Item' | 'OrderLine';
   ownerId: string;
+  itemId?: string;
   orderNo?: string;
   title: string;
   onClose: () => void;
@@ -50,19 +57,26 @@ export function BomEditorDrawer({
   const editable = canEdit(ownerType === 'OrderLine' ? 'custom_routing_bom' : 'masters_commercial');
 
   const [lines, setLines] = useState<BomRowDraft[]>([]);
-  const [steps, setSteps] = useState<{ step_code: string; name: string }[]>([]);
+  const [steps, setSteps] = useState<{ step_code: string; name: string; yield_pct?: number; output_item_id?: string | null }[]>([]);
+  const [links, setLinks] = useState<{ predecessor_step: string; successor_step: string; qty_ratio?: number }[]>([]);
   const [materials, setMaterials] = useState<ItemLite[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [checkErrors, setCheckErrors] = useState<string[]>([]);
+  const [checkInfos, setCheckInfos] = useState<string[]>([]);
+  const [itemBomPicker, setItemBomPicker] = useState<(BomRowDraft & { id: string; material_code?: string; material_name?: string; material_uom?: string })[] | null>(null);
+  const [selectedItemBomIds, setSelectedItemBomIds] = useState<Set<string>>(new Set());
 
   const load = () => {
     if (!ownerId) return;
     setLoading(true);
     setError('');
+    setCheckErrors([]);
+    setCheckInfos([]);
     Promise.all([
       apiFetch<{ items: (BomRowDraft & { id: string })[] }>(`/api/masters/boms/${ownerType}/${ownerId}`),
-      apiFetch<{ steps: { step_code: string; name: string }[] }>(`/api/masters/routings/${ownerType}/${ownerId}`),
+      apiFetch<{ steps: { step_code: string; name: string; yield_pct?: number; output_item_id?: string | null }[]; links?: { predecessor_step: string; successor_step: string; qty_ratio?: number }[] }>(`/api/masters/routings/${ownerType}/${ownerId}`),
       apiFetch<{ items: ItemLite[] }>('/api/masters/items'),
     ])
       .then(([b, r, it]) => {
@@ -78,6 +92,7 @@ export function BomEditorDrawer({
           })),
         );
         setSteps(r.steps || []);
+        setLinks(r.links || []);
         setMaterials((it.items || []).filter((m) => m.item_type === 'RM' || m.item_type === 'SFG'));
       })
       .catch((err) => setError(err instanceof Error ? err.message : 'Failed to load BOM.'))
@@ -87,6 +102,46 @@ export function BomEditorDrawer({
   useEffect(() => {
     if (open) load();
   }, [open, ownerType, ownerId]);
+
+  const materialMap = new Map(materials.map((m) => [m.id, m]));
+
+  // Section 24.7: Standard material cost for 1 finished unit (unrounded exact flow x std_cost)
+  const stdMaterialCostInr = (() => {
+    if (lines.length === 0) return 0;
+    const flow = computeQuantityFlow(
+      1,
+      'nos',
+      steps.map((s) => ({ step_code: s.step_code, yield_pct: Number(s.yield_pct || 100) })),
+      links.map((l) => ({ predecessor_step: l.predecessor_step, successor_step: l.successor_step, qty_ratio: Number(l.qty_ratio || 1) })),
+    );
+    let totalPaise = 0;
+    for (const l of lines) {
+      if (l.supply === 'Earlier step') continue;
+      const mat = materialMap.get(l.material_item_id);
+      if (!mat) continue;
+      const stepInput = flow.get(l.step_code)?.input_qty_exact ?? 1;
+      const needed = stepInput * Number(l.qty_per_unit || 0) * (1 + Number(l.scrap_pct || 0) / 100);
+      totalPaise += needed * Number(mat.std_cost_paise || 0);
+    }
+    return totalPaise / 100;
+  })();
+
+  const handleCheckBom = () => {
+    const errs = validateBom(
+      lines.map((l) => ({
+        ...l,
+        material_label: materialMap.get(l.material_item_id)?.code || l.material_item_id,
+      })),
+      steps,
+      links,
+    );
+    const infos = computeBomInfoWarnings(steps, lines);
+    setCheckErrors(errs);
+    setCheckInfos(infos);
+    if (errs.length === 0) {
+      showToast('BOM check passed.');
+    }
+  };
 
   const addLine = () => {
     setLines((prev) => [
@@ -103,24 +158,68 @@ export function BomEditorDrawer({
     ]);
   };
 
-  const handleCopyFromItem = async () => {
-    if (!orderNo) return;
+  const handleOpenItemBomPicker = async () => {
+    if (!itemId) {
+      // Fallback if caller didn't pass itemId
+      if (!orderNo) return;
+      try {
+        const res = await apiFetch<{ linesCopied: number; skippedSteps: string[] }>(
+          `/api/orders/${encodeURIComponent(orderNo)}/lines/${ownerId}/copy-bom`,
+          { method: 'POST' },
+        );
+        showToast(
+          res.skippedSteps.length > 0
+            ? `Copied ${res.linesCopied} BOM lines. Skipped steps not on custom routing: ${res.skippedSteps.join(', ')}.`
+            : `Copied ${res.linesCopied} BOM lines from item standard.`,
+        );
+        load();
+        onSaved();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to copy item BOM.');
+      }
+      return;
+    }
     setError('');
     try {
-      const res = await apiFetch<{ linesCopied: number; skippedSteps: string[] }>(
-        `/api/orders/${encodeURIComponent(orderNo)}/lines/${ownerId}/copy-bom`,
-        { method: 'POST' },
+      const res = await apiFetch<{ items: (BomRowDraft & { id: string; material_code?: string; material_name?: string; material_uom?: string })[] }>(
+        `/api/masters/boms/Item/${itemId}`,
       );
-      showToast(
-        res.skippedSteps.length > 0
-          ? `Copied ${res.linesCopied} BOM lines. Skipped steps not on custom routing: ${res.skippedSteps.join(', ')}.`
-          : `Copied ${res.linesCopied} BOM lines from item standard.`,
-      );
-      load();
-      onSaved();
+      const list = res.items || [];
+      setItemBomPicker(list);
+      setSelectedItemBomIds(new Set(list.map((x) => x.id)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to copy item BOM.');
+      setError(err instanceof Error ? err.message : 'Unable to load item BOM.');
     }
+  };
+
+  const handleAddSelectedFromItem = () => {
+    if (!itemBomPicker) return;
+    const validStepSet = new Set(steps.map((s) => s.step_code));
+    const chosen = itemBomPicker.filter((x) => selectedItemBomIds.has(x.id));
+    const added: BomRowDraft[] = [];
+    const skipped: string[] = [];
+    for (const x of chosen) {
+      if (steps.length > 0 && !validStepSet.has(x.step_code)) {
+        skipped.push(x.step_code);
+        continue;
+      }
+      added.push({
+        step_code: x.step_code,
+        material_item_id: x.material_item_id,
+        qty_per_unit: Number(x.qty_per_unit),
+        scrap_pct: Number(x.scrap_pct || 0),
+        supply: x.supply === 'Earlier step' ? 'Earlier step' : 'Stock',
+        from_step_code: x.from_step_code || '',
+        issue_timing: x.issue_timing === 'In daily lots' ? 'In daily lots' : 'At step start',
+      });
+    }
+    if (added.length > 0) setLines((prev) => [...prev, ...added]);
+    if (skipped.length > 0) {
+      showToast(`Added ${added.length} line(s). Skipped steps not on custom routing: ${[...new Set(skipped)].join(', ')}.`, 'error');
+    } else if (added.length > 0) {
+      showToast(`Added ${added.length} line(s) from item BOM.`);
+    }
+    setItemBomPicker(null);
   };
 
   const handleSave = async () => {
@@ -152,10 +251,17 @@ export function BomEditorDrawer({
     <Drawer
       open={open}
       title={title}
-      widthClass="max-w-3xl"
+      widthClass="max-w-4xl"
       onClose={onClose}
       footer={
         <>
+          <button
+            type="button"
+            onClick={handleCheckBom}
+            className="px-3 py-1.5 border border-[var(--ln)] rounded text-xs hover:bg-[var(--muted-bg)] cursor-pointer mr-auto"
+          >
+            Check BOM
+          </button>
           <button type="button" onClick={onClose} className="px-3 py-1.5 border border-[var(--ln)] rounded text-xs cursor-pointer">
             Close
           </button>
@@ -184,10 +290,10 @@ export function BomEditorDrawer({
             </div>
             {editable && (
               <div className="flex items-center gap-2 shrink-0">
-                {ownerType === 'OrderLine' && orderNo && (
+                {ownerType === 'OrderLine' && (orderNo || itemId) && (
                   <button
                     type="button"
-                    onClick={handleCopyFromItem}
+                    onClick={handleOpenItemBomPicker}
                     className="px-2.5 py-1.5 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] cursor-pointer"
                   >
                     Add from item BOM
@@ -212,12 +318,25 @@ export function BomEditorDrawer({
             </div>
           )}
 
+          {checkErrors.length > 0 && (
+            <div className="p-2.5 rounded border border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)] flex flex-col gap-1">
+              {checkErrors.map((e, i) => <div key={i}>{e}</div>)}
+            </div>
+          )}
+
+          {checkInfos.length > 0 && (
+            <div className="p-2.5 rounded border border-[var(--ln)] bg-[var(--sf-2)] text-[var(--mu)] flex flex-col gap-0.5">
+              {checkInfos.map((info, i) => <div key={i}>{info}</div>)}
+            </div>
+          )}
+
           <div className="overflow-x-auto border border-[var(--ln)] rounded">
             <table className="w-full text-xs border-collapse">
               <thead>
                 <tr className="bg-[var(--sf-2)] border-b border-[var(--ln)] text-left">
                   <th className="px-2 py-2 font-semibold">Step</th>
                   <th className="px-2 py-2 font-semibold">Material</th>
+                  <th className="px-2 py-2 font-semibold w-14">Unit</th>
                   <th className="px-2 py-2 font-semibold w-24">Qty / unit</th>
                   <th className="px-2 py-2 font-semibold w-20">Scrap %</th>
                   <th className="px-2 py-2 font-semibold w-28">Supply</th>
@@ -229,12 +348,14 @@ export function BomEditorDrawer({
               <tbody>
                 {lines.length === 0 && (
                   <tr>
-                    <td colSpan={editable ? 8 : 7} className="px-3 py-6 text-center text-[var(--mu)]">
+                    <td colSpan={editable ? 9 : 8} className="px-3 py-6 text-center text-[var(--mu)]">
                       No BOM lines defined yet.
                     </td>
                   </tr>
                 )}
-                {lines.map((l, idx) => (
+                {lines.map((l, idx) => {
+                  const mat = materialMap.get(l.material_item_id);
+                  return (
                   <tr key={idx} className="border-b border-[var(--ln)] last:border-b-0">
                     <td className="px-2 py-1.5">
                       <select
@@ -258,10 +379,11 @@ export function BomEditorDrawer({
                       >
                         <option value="">Select</option>
                         {materials.map((m) => (
-                          <option key={m.id} value={m.id}>{m.code} — {m.name} ({m.uom})</option>
+                          <option key={m.id} value={m.id}>{m.code} — {m.name}</option>
                         ))}
                       </select>
                     </td>
+                    <td className="px-2 py-1.5 text-[var(--mu)]">{mat?.uom || '—'}</td>
                     <td className="px-2 py-1.5">
                       <input
                         type="number"
@@ -332,10 +454,59 @@ export function BomEditorDrawer({
                       </td>
                     )}
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
+
+          <div className="p-2.5 bg-[var(--sf-2)] border border-[var(--ln)] rounded text-xs font-medium tabular-nums">
+            Standard material cost for 1 finished unit: ₹{stdMaterialCostInr.toFixed(2)}
+          </div>
+
+          {itemBomPicker && (
+            <div className="p-3 border border-[var(--ac)] rounded bg-[var(--sf)] flex flex-col gap-2">
+              <div className="font-semibold">Select lines from item standard BOM</div>
+              {itemBomPicker.length === 0 ? (
+                <div className="text-[var(--mu)]">This item has no standard BOM lines defined.</div>
+              ) : (
+                <div className="flex flex-col gap-1.5 max-h-48 overflow-auto">
+                  {itemBomPicker.map((row) => (
+                    <label key={row.id} className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={selectedItemBomIds.has(row.id)}
+                        onChange={(e) => {
+                          setSelectedItemBomIds((prev) => {
+                            const next = new Set(prev);
+                            if (e.target.checked) next.add(row.id);
+                            else next.delete(row.id);
+                            return next;
+                          });
+                        }}
+                      />
+                      <span className="font-num">{row.step_code}</span>
+                      <span>{row.material_code || materialMap.get(row.material_item_id)?.code} — {row.material_name || materialMap.get(row.material_item_id)?.name}</span>
+                      <span className="ml-auto tabular-nums text-[var(--mu)]">{row.qty_per_unit} {row.material_uom || ''}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={() => setItemBomPicker(null)} className="px-2.5 py-1 border border-[var(--ln)] rounded cursor-pointer">
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedItemBomIds.size === 0}
+                  onClick={handleAddSelectedFromItem}
+                  className="px-2.5 py-1 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  Add selected
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </Drawer>
@@ -646,6 +817,10 @@ export function PlanBatchesModal({
             </button>
           )}
 
+          <div className={`text-xs font-semibold tabular-nums ${Math.abs(Math.round(batches.reduce((s, b) => s + Number(b.qty || 0), 0) * 1000) / 1000 - Math.round(lineQty * 1000) / 1000) > 1e-6 ? 'text-[var(--bad)]' : 'text-[var(--ok)]'}`}>
+            Total {Math.round(batches.reduce((s, b) => s + Number(b.qty || 0), 0) * 1000) / 1000} of {lineQty}
+          </div>
+
           {(error || liveErrors.length > 0) && (
             <div className="p-2.5 rounded border border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)] flex flex-col gap-1">
               {(error ? [error] : liveErrors).map((m, i) => (
@@ -662,6 +837,14 @@ export function PlanBatchesModal({
 // ============================================================
 // Hold / Update Hold Modal (Section 30.4.4 / T49 / T52)
 // ============================================================
+function defaultTomorrow0800Local(): string {
+  const d = new Date(Date.now() + 86_400_000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}T08:00`;
+}
+
 export function HoldOrderModal({
   open,
   orderNo,
@@ -669,8 +852,10 @@ export function HoldOrderModal({
   initialReason,
   initialNote,
   initialHoldUntil,
+  defaultKeepSlots,
   onClose,
   onSaved,
+  onSubmitOverride,
 }: {
   open: boolean;
   orderNo: string;
@@ -678,14 +863,17 @@ export function HoldOrderModal({
   initialReason?: string | null;
   initialNote?: string | null;
   initialHoldUntil?: string | null;
+  defaultKeepSlots?: boolean;
   onClose: () => void;
   onSaved: () => void;
+  onSubmitOverride?: (payload: { reason: string; note: string | null; hold_until: string | null; keep_slots: boolean }) => Promise<void>;
 }) {
   const { showToast } = useAuth();
   const [reason, setReason] = useState(initialReason || 'customer_request');
   const [note, setNote] = useState(initialNote || '');
-  const [holdUntil, setHoldUntil] = useState(initialHoldUntil ? initialHoldUntil.slice(0, 16) : '');
-  const [keepSlots, setKeepSlots] = useState(false);
+  const [holdType, setHoldType] = useState<'indefinite' | 'until'>(initialHoldUntil ? 'until' : 'indefinite');
+  const [holdUntil, setHoldUntil] = useState(initialHoldUntil ? initialHoldUntil.slice(0, 16) : defaultTomorrow0800Local());
+  const [keepSlots, setKeepSlots] = useState(Boolean(defaultKeepSlots));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -693,28 +881,47 @@ export function HoldOrderModal({
     if (open) {
       setReason(initialReason || 'customer_request');
       setNote(initialNote || '');
-      setHoldUntil(initialHoldUntil ? initialHoldUntil.slice(0, 16) : '');
-      setKeepSlots(false);
+      setHoldType(initialHoldUntil ? 'until' : 'indefinite');
+      setHoldUntil(initialHoldUntil ? initialHoldUntil.slice(0, 16) : defaultTomorrow0800Local());
+      setKeepSlots(Boolean(defaultKeepSlots));
       setError('');
     }
-  }, [open, initialReason, initialNote, initialHoldUntil]);
+  }, [open, initialReason, initialNote, initialHoldUntil, defaultKeepSlots]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setError('');
     try {
+      const resolvedHoldUntil = holdType === 'until' && holdUntil ? new Date(holdUntil).toISOString() : null;
       const payload = {
         reason,
         note: note.trim() || null,
-        hold_until: holdUntil ? new Date(holdUntil).toISOString() : null,
-        ...(mode === 'create' ? { keep_slots: keepSlots } : {}),
+        hold_until: resolvedHoldUntil,
+        keep_slots: keepSlots,
       };
+      if (onSubmitOverride) {
+        await onSubmitOverride(payload);
+        onClose();
+        return;
+      }
       await apiFetch(`/api/orders/${encodeURIComponent(orderNo)}/hold`, {
         method: mode === 'create' ? 'POST' : 'PATCH',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(mode === 'create' ? payload : { reason: payload.reason, note: payload.note, hold_until: payload.hold_until }),
       });
-      showToast(mode === 'create' ? `Order ${orderNo} placed on hold.` : `Hold updated for ${orderNo}.`);
+      if (mode === 'create') {
+        showToast(
+          resolvedHoldUntil
+            ? `Order put on hold till ${formatIstShortDate(resolvedHoldUntil)}.`
+            : 'Order put on hold.',
+        );
+      } else {
+        showToast(
+          resolvedHoldUntil
+            ? `Order put on hold till ${formatIstShortDate(resolvedHoldUntil)}.`
+            : 'Order put on hold.',
+        );
+      }
       onSaved();
       onClose();
     } catch (err) {
@@ -727,7 +934,7 @@ export function HoldOrderModal({
   return (
     <Drawer
       open={open}
-      title={mode === 'create' ? `Put ${orderNo} on hold` : `Change hold — ${orderNo}`}
+      title={onSubmitOverride ? `Hold selected orders` : mode === 'create' ? `Put ${orderNo} on hold` : `Change hold — ${orderNo}`}
       widthClass="max-w-md"
       onClose={onClose}
     >
@@ -757,15 +964,27 @@ export function HoldOrderModal({
             className="p-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
           />
         </label>
-        <label className="flex flex-col gap-1">
-          <span className="font-medium">Hold until (optional, within 365 days)</span>
-          <input
-            type="datetime-local"
-            value={holdUntil}
-            onChange={(e) => setHoldUntil(e.target.value)}
-            className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
-          />
-        </label>
+        <div className="flex flex-col gap-1.5">
+          <span className="font-medium">Hold type</span>
+          <div className="flex items-center gap-4">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="radio" name="hold_type" checked={holdType === 'indefinite'} onChange={() => setHoldType('indefinite')} />
+              <span>Until I resume</span>
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input type="radio" name="hold_type" checked={holdType === 'until'} onChange={() => setHoldType('until')} />
+              <span>Until a date</span>
+            </label>
+          </div>
+          {holdType === 'until' && (
+            <input
+              type="datetime-local"
+              value={holdUntil}
+              onChange={(e) => setHoldUntil(e.target.value)}
+              className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)] mt-1"
+            />
+          )}
+        </div>
         {mode === 'create' && (
           <label className="flex items-center gap-2">
             <input
@@ -802,11 +1021,15 @@ export function FlagsDrawer({
   orderNo,
   onClose,
   onChanged,
+  onOpenRouting,
+  onOpenBom,
 }: {
   open: boolean;
   orderNo: string;
   onClose: () => void;
   onChanged: () => void;
+  onOpenRouting?: (lineId: string, label: string) => void;
+  onOpenBom?: (lineId: string, label: string) => void;
 }) {
   const { canEdit, showToast } = useAuth();
   const canBomRoute = canEdit('flags_bom_route');
@@ -816,6 +1039,11 @@ export function FlagsDrawer({
   const [events, setEvents] = useState<any[]>([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  const [markDialog, setMarkDialog] = useState<{ lineId: string; itemCode: string; kind: 'bom-pending' | 'route-pending' | 'material' } | null>(null);
+  const [markNote, setMarkNote] = useState('');
+  const [markExpectedDate, setMarkExpectedDate] = useState('');
+  const [removeOpsConfirm, setRemoveOpsConfirm] = useState<{ lineId: string; note: string | null; expected_date: string | null; message: string } | null>(null);
 
   const load = () => {
     if (!orderNo) return;
@@ -831,22 +1059,56 @@ export function FlagsDrawer({
   };
 
   useEffect(() => {
-    if (open) load();
+    if (open) {
+      setMarkDialog(null);
+      setRemoveOpsConfirm(null);
+      load();
+    }
   }, [open, orderNo]);
 
-  const toggleFlag = async (lineId: string, kind: 'bom-pending' | 'route-pending' | 'material', nextActive: boolean) => {
+  const submitFlag = async (
+    lineId: string,
+    kind: 'bom-pending' | 'route-pending' | 'material',
+    nextActive: boolean,
+    opts?: { note?: string | null; expected_date?: string | null; confirm_remove_ops?: boolean },
+  ) => {
     setError('');
     try {
       await apiFetch(`/api/order-lines/${lineId}/flags/${kind}`, {
         method: 'POST',
-        body: JSON.stringify({ active: nextActive }),
+        body: JSON.stringify({
+          active: nextActive,
+          note: opts?.note ?? null,
+          expected_date: opts?.expected_date ?? null,
+          confirm_remove_ops: Boolean(opts?.confirm_remove_ops),
+        }),
       });
-      showToast('Flag updated.');
+      if (kind === 'bom-pending') showToast(nextActive ? 'BOM marked pending.' : 'BOM received.');
+      else if (kind === 'route-pending') showToast(nextActive ? 'Route marked pending.' : 'Route received.');
+      else showToast(nextActive ? 'Material shortage marked.' : 'Material shortage cleared.');
+      setMarkDialog(null);
+      setRemoveOpsConfirm(null);
       load();
       onChanged();
     } catch (err) {
+      if (err instanceof ApiError && err.code === 'confirm_remove_ops') {
+        setRemoveOpsConfirm({
+          lineId,
+          note: opts?.note ?? null,
+          expected_date: opts?.expected_date ?? null,
+          message: err.message,
+        });
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Unable to update flag.');
     }
+  };
+
+  const openMarkDialog = (lineId: string, itemCode: string, kind: 'bom-pending' | 'route-pending' | 'material') => {
+    setMarkNote('');
+    setMarkExpectedDate('');
+    setError('');
+    setMarkDialog({ lineId, itemCode, kind });
   };
 
   return (
@@ -860,52 +1122,138 @@ export function FlagsDrawer({
               {error}
             </div>
           )}
-          <div className="flex flex-col gap-2">
-            {lines.map((l) => (
-              <div key={l.id} className="p-3 border border-[var(--ln)] rounded bg-[var(--sf-2)] flex flex-col gap-2">
-                <div className="font-semibold">
-                  Line {l.line_no}: <span className="font-num">{l.item_code}</span> — {l.item_name}
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={!canBomRoute}
-                    onClick={() => toggleFlag(l.id, 'bom-pending', !l.bom_pending)}
-                    className={`px-2 py-1 rounded border text-[11px] cursor-pointer disabled:opacity-50 ${
-                      l.bom_pending
-                        ? 'border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)] font-semibold'
-                        : 'border-[var(--ln)] bg-[var(--sf)]'
-                    }`}
-                  >
-                    BOM pending: {l.bom_pending ? `Yes (${l.bom_pending_source})` : 'No'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canBomRoute}
-                    onClick={() => toggleFlag(l.id, 'route-pending', !l.route_pending)}
-                    className={`px-2 py-1 rounded border text-[11px] cursor-pointer disabled:opacity-50 ${
-                      l.route_pending
-                        ? 'border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)] font-semibold'
-                        : 'border-[var(--ln)] bg-[var(--sf)]'
-                    }`}
-                  >
-                    Route pending: {l.route_pending ? `Yes (${l.route_pending_source})` : 'No'}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canMat}
-                    onClick={() => toggleFlag(l.id, 'material', !l.material_shortage_manual)}
-                    className={`px-2 py-1 rounded border text-[11px] cursor-pointer disabled:opacity-50 ${
-                      l.material_shortage_manual || l.auto_mat_short_count > 0
-                        ? 'border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)] font-semibold'
-                        : 'border-[var(--ln)] bg-[var(--sf)]'
-                    }`}
-                  >
-                    Material short: {l.auto_mat_short_count > 0 ? `Auto (${l.auto_mat_short_count})` : l.material_shortage_manual ? 'Manual' : 'No'}
-                  </button>
-                </div>
+
+          {markDialog && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                submitFlag(markDialog.lineId, markDialog.kind, true, {
+                  note: markNote.trim() || null,
+                  expected_date: markExpectedDate || null,
+                });
+              }}
+              className="p-3 border border-[var(--ac)] rounded bg-[var(--sf)] flex flex-col gap-2"
+            >
+              <div className="font-semibold">
+                {markDialog.kind === 'bom-pending' ? 'Mark BOM pending' : markDialog.kind === 'route-pending' ? 'Mark Route pending' : 'Mark material shortage'} — {markDialog.itemCode}
               </div>
-            ))}
+              <label className="flex flex-col gap-1">
+                <span className="text-[var(--mu)]">Note (optional, max 200)</span>
+                <input maxLength={200} value={markNote} onChange={(e) => setMarkNote(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded" />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span className="text-[var(--mu)]">Expected date (optional, today or later)</span>
+                <input type="date" min={toIstDateOnly(new Date())} value={markExpectedDate} onChange={(e) => setMarkExpectedDate(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded" />
+              </label>
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={() => setMarkDialog(null)} className="px-2.5 py-1 border border-[var(--ln)] rounded cursor-pointer">
+                  Cancel
+                </button>
+                <button type="submit" className="px-2.5 py-1 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">
+                  Save
+                </button>
+              </div>
+            </form>
+          )}
+
+          {removeOpsConfirm && (
+            <div className="p-3 border border-[var(--bad)] rounded bg-[var(--bad-bg)] text-[var(--bad)] flex flex-col gap-2">
+              <div className="font-medium">{removeOpsConfirm.message}</div>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => setRemoveOpsConfirm(null)} className="px-2.5 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] text-[var(--ink)] cursor-pointer">
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    submitFlag(removeOpsConfirm.lineId, 'route-pending', true, {
+                      note: removeOpsConfirm.note,
+                      expected_date: removeOpsConfirm.expected_date,
+                      confirm_remove_ops: true,
+                    })
+                  }
+                  className="px-2.5 py-1 rounded bg-[var(--bad)] text-white font-semibold cursor-pointer"
+                >
+                  Continue
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-2">
+            {lines.map((l) => {
+              const autoBom = l.bom_pending && l.bom_pending_source === 'auto';
+              const autoRoute = l.route_pending && l.route_pending_source === 'auto';
+              const autoMatOnly = l.auto_mat_short_count > 0 && !l.material_shortage_manual;
+              return (
+                <div key={l.id} className="p-3 border border-[var(--ln)] rounded bg-[var(--sf-2)] flex flex-col gap-2">
+                  <div className="font-semibold">
+                    Line {l.line_no}: <span className="font-num">{l.item_code}</span> — {l.item_name}
+                  </div>
+                  <div className="flex flex-wrap gap-2 items-center">
+                    <button
+                      type="button"
+                      disabled={!canBomRoute || autoBom}
+                      title={autoBom ? 'Define the BOM to clear this.' : undefined}
+                      onClick={() => (l.bom_pending ? submitFlag(l.id, 'bom-pending', false) : openMarkDialog(l.id, l.item_code, 'bom-pending'))}
+                      className={`px-2 py-1 rounded border text-[11px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        l.bom_pending
+                          ? 'border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)] font-semibold'
+                          : 'border-[var(--ln)] bg-[var(--sf)]'
+                      }`}
+                    >
+                      BOM pending: {l.bom_pending ? `Yes (${l.bom_pending_source})` : 'No'}
+                    </button>
+                    {autoBom && onOpenBom && (
+                      <button
+                        type="button"
+                        onClick={() => { onClose(); onOpenBom(l.id, `${l.item_code} (L${l.line_no})`); }}
+                        className="text-[11px] text-[var(--ac)] underline cursor-pointer"
+                      >
+                        Define BOM
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={!canBomRoute || autoRoute}
+                      title={autoRoute ? 'Define the routing to clear this.' : undefined}
+                      onClick={() => (l.route_pending ? submitFlag(l.id, 'route-pending', false) : openMarkDialog(l.id, l.item_code, 'route-pending'))}
+                      className={`px-2 py-1 rounded border text-[11px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        l.route_pending
+                          ? 'border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)] font-semibold'
+                          : 'border-[var(--ln)] bg-[var(--sf)]'
+                      }`}
+                    >
+                      Route pending: {l.route_pending ? `Yes (${l.route_pending_source})` : 'No'}
+                    </button>
+                    {autoRoute && onOpenRouting && (
+                      <button
+                        type="button"
+                        onClick={() => { onClose(); onOpenRouting(l.id, `${l.item_code} (L${l.line_no})`); }}
+                        className="text-[11px] text-[var(--ac)] underline cursor-pointer"
+                      >
+                        Define routing
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={!canMat || autoMatOnly}
+                      title={autoMatOnly ? 'Stock is short. Request purchase or wait for receipt.' : undefined}
+                      onClick={() => (l.material_shortage_manual ? submitFlag(l.id, 'material', false) : openMarkDialog(l.id, l.item_code, 'material'))}
+                      className={`px-2 py-1 rounded border text-[11px] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        l.material_shortage_manual || l.auto_mat_short_count > 0
+                          ? 'border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)] font-semibold'
+                          : 'border-[var(--ln)] bg-[var(--sf)]'
+                      }`}
+                    >
+                      Material short: {l.auto_mat_short_count > 0 ? `Auto (${l.auto_mat_short_count})` : l.material_shortage_manual ? 'Manual' : 'No'}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           <div>
@@ -1001,7 +1349,7 @@ export function OrderImportModal({
         method: 'POST',
         body: fd,
       });
-      showToast(`Imported ${res.imported_rows} row(s) into ${res.created_orders.length} Draft order(s).`);
+      showToast(`Created ${res.created_orders.length} orders.`);
       onImported();
       onClose();
     } catch (err) {
@@ -1089,6 +1437,13 @@ export function OrderImportModal({
                 </span>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPreview(null)}
+                  className="px-2.5 py-1 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] cursor-pointer"
+                >
+                  Back
+                </button>
                 {preview.errorCount > 0 && (
                   <button
                     type="button"

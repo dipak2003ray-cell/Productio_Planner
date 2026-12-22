@@ -1,9 +1,19 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Plus, Search, GitBranch, Layers, Trash2, CheckCircle2, AlertCircle } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Plus, Search, GitBranch, Layers, Trash2, CheckCircle2, AlertCircle, Copy, ArrowUp, ArrowDown, Link2 } from 'lucide-react';
 import { apiFetch, formatIstDateTime, formatPaiseToInr } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { DataTable, type ColumnDef } from '../components/DataTable';
 import { Drawer } from '../components/Drawer';
+import { RoutingGraphPreview } from '../components/RoutingGraphPreview';
+import {
+  autoLinkStepsInOrder,
+  computeRoutingSummary,
+  countTouchingLinks,
+  duplicateStepAt,
+  formatDeleteStepConfirm,
+  moveStepInList,
+  nextStepCode,
+} from '../shared/routingGraph';
 import {
   BOM_SUPPLIES,
   CREW_ROLES,
@@ -277,23 +287,44 @@ export function RoutingEditorDrawer({
   const [groups, setGroups] = useState<MachineGroup[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [sfgItems, setSfgItems] = useState<Item[]>([]);
+  const [templates, setTemplates] = useState<{ id: string; code: string; name: string }[]>([]);
+  const [selectedStepIdx, setSelectedStepIdx] = useState<number | null>(null);
+  const [dirty, setDirty] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [checkErrors, setCheckErrors] = useState<{ code: string; message: string }[] | null>(null);
   const [serverError, setServerError] = useState('');
+  const [confirmAutoLink, setConfirmAutoLink] = useState(false);
+  const [pendingDeleteIdx, setPendingDeleteIdx] = useState<number | null>(null);
+  const [pendingTemplateId, setPendingTemplateId] = useState<string>('');
+  const [showSaveTplDialog, setShowSaveTplDialog] = useState(false);
+  const [tplForm, setTplForm] = useState({ code: '', name: '' });
+  const [tplSaving, setTplSaving] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+
+  const canSaveTemplate = canEdit('masters_templates');
+  const markDirty = () => setDirty(true);
 
   useEffect(() => {
     if (!open || !ownerId) return;
     setLoading(true);
     setCheckErrors(null);
     setServerError('');
+    setDirty(false);
+    setSelectedStepIdx(null);
+    setConfirmAutoLink(false);
+    setPendingDeleteIdx(null);
+    setPendingTemplateId('');
+    setShowSaveTplDialog(false);
+    setConfirmDiscard(false);
     Promise.all([
       apiFetch<{ steps: (StepDraft & { crew: CrewDraft[] })[]; links: LinkDraft[] }>(`/api/masters/routings/${ownerType}/${ownerId}`),
       apiFetch<{ items: MachineGroup[] }>('/api/masters/machine-groups'),
       apiFetch<{ items: Skill[] }>('/api/masters/skills'),
       apiFetch<{ items: Item[] }>('/api/masters/items'),
+      apiFetch<{ items: { id: string; code: string; name: string }[] }>('/api/masters/routing-templates').catch(() => ({ items: [] })),
     ])
-      .then(([r, g, sk, it]) => {
+      .then(([r, g, sk, it, tpl]) => {
         setSteps(
           (r.steps || []).map((s) => ({
             step_code: s.step_code,
@@ -332,10 +363,25 @@ export function RoutingEditorDrawer({
         setGroups(g.items);
         setSkills(sk.items);
         setSfgItems(it.items.filter((x) => x.item_type === 'SFG' || x.item_type === 'FG'));
+        setTemplates(tpl.items || []);
       })
       .catch((err) => setServerError(err instanceof Error ? err.message : 'Failed to load routing.'))
       .finally(() => setLoading(false));
   }, [open, ownerType, ownerId]);
+
+  const routingSummary = useMemo(() => computeRoutingSummary(steps, links), [steps, links]);
+  const graphSteps = useMemo(() => {
+    const gMap = new Map(groups.map((g) => [g.id, g.name]));
+    return steps.map((s) => ({
+      step_code: s.step_code,
+      seq: s.seq,
+      name: s.name,
+      machine_group_id: s.machine_group_id,
+      machine_group_name: gMap.get(s.machine_group_id) || '',
+      run_min_per_unit: s.run_min_per_unit,
+      setup_min: s.setup_min,
+    }));
+  }, [steps, groups]);
 
   const toInputs = (): { stepInputs: RoutingStepInput[]; linkInputs: RoutingLinkInput[] } => {
     const gMap = new Map(groups.map((g) => [g.id, g]));
@@ -410,11 +456,12 @@ export function RoutingEditorDrawer({
   };
 
   const addStep = () => {
+    const code = nextStepCode(steps);
     const nextSeq = (steps.length + 1) * 10;
     setSteps((prev) => [
       ...prev,
       {
-        step_code: `S${nextSeq}`,
+        step_code: code,
         seq: nextSeq,
         name: '',
         machine_group_id: groups[0]?.id || '',
@@ -427,6 +474,156 @@ export function RoutingEditorDrawer({
         crew: skills[0] ? [{ skill_id: skills[0].id, role: 'Operator', count: 1, min_skill_level: 1 }] : [],
       },
     ]);
+    setSelectedStepIdx(steps.length);
+    markDirty();
+  };
+
+  const handleDuplicateStep = (idx: number) => {
+    const res = duplicateStepAt(steps, idx);
+    if (res.newIndex >= 0) {
+      setSteps(res.steps);
+      setSelectedStepIdx(res.newIndex);
+      markDirty();
+    }
+  };
+
+  const handleMoveStep = (idx: number, dir: -1 | 1) => {
+    const res = moveStepInList(steps, idx, dir);
+    setSteps(res.steps);
+    setSelectedStepIdx(res.newIndex);
+    markDirty();
+  };
+
+  const executeDeleteStep = (idx: number) => {
+    const target = steps[idx];
+    if (!target) return;
+    const norm = target.step_code.trim().toUpperCase();
+    setSteps((prev) => prev.filter((_, i) => i !== idx));
+    setLinks((prev) =>
+      prev.filter(
+        (l) => l.predecessor_step.trim().toUpperCase() !== norm && l.successor_step.trim().toUpperCase() !== norm,
+      ),
+    );
+    setPendingDeleteIdx(null);
+    setSelectedStepIdx(null);
+    markDirty();
+  };
+
+  const requestDeleteStep = (idx: number) => {
+    const target = steps[idx];
+    if (!target) return;
+    const touching = countTouchingLinks(links, target.step_code);
+    if (touching > 0) {
+      setPendingDeleteIdx(idx);
+    } else {
+      executeDeleteStep(idx);
+    }
+  };
+
+  const handleAutoLinkConfirm = () => {
+    const nextLinks = autoLinkStepsInOrder(steps).map((l) => ({
+      predecessor_step: l.predecessor_step,
+      successor_step: l.successor_step,
+      link_type: l.link_type,
+      lag_min: Number(l.lag_min || 0),
+      lag_basis: (l.lag_basis === 'Elapsed' ? 'Elapsed' : 'Working') as 'Working' | 'Elapsed',
+      transfer_mode: '' as const,
+      transfer_qty: '',
+      transfer_pct: '',
+      ff_lag_min: '',
+      release_set_qty: '',
+      qty_ratio: 1,
+    }));
+    setLinks(nextLinks);
+    setConfirmAutoLink(false);
+    markDirty();
+    showToast('Steps linked in order.');
+  };
+
+  const handleApplyTemplate = async (templateId: string) => {
+    if (!templateId) return;
+    try {
+      const r = await apiFetch<{ steps: (StepDraft & { crew: CrewDraft[] })[]; links: LinkDraft[] }>(
+        `/api/masters/routings/Template/${templateId}`,
+      );
+      setSteps(
+        (r.steps || []).map((s) => ({
+          step_code: s.step_code,
+          seq: Number(s.seq || 10),
+          name: s.name || '',
+          machine_group_id: s.machine_group_id || '',
+          setup_min: Number(s.setup_min || 0),
+          repeat_setup_min: Number(s.repeat_setup_min ?? s.setup_min ?? 0),
+          setup_family: s.setup_family || '',
+          run_min_per_unit: Number(s.run_min_per_unit || 1),
+          yield_pct: Number(s.yield_pct || 100),
+          output_item_id: s.output_item_id || '',
+          crew: (s.crew || []).map((c) => ({
+            skill_id: c.skill_id,
+            role: c.role === 'Helper' ? 'Helper' : 'Operator',
+            count: Number(c.count || 1),
+            min_skill_level: Number(c.min_skill_level || 1),
+          })),
+        })),
+      );
+      setLinks(
+        (r.links || []).map((l) => ({
+          predecessor_step: l.predecessor_step,
+          successor_step: l.successor_step,
+          link_type: l.link_type || 'FS',
+          lag_min: Number(l.lag_min || 0),
+          lag_basis: l.lag_basis || 'Working',
+          transfer_mode: l.transfer_mode || '',
+          transfer_qty: l.transfer_qty ? String(l.transfer_qty) : '',
+          transfer_pct: l.transfer_pct ? String(l.transfer_pct) : '',
+          ff_lag_min: l.ff_lag_min !== null && l.ff_lag_min !== undefined ? String(l.ff_lag_min) : '',
+          release_set_qty: l.release_set_qty ? String(l.release_set_qty) : '',
+          qty_ratio: Number(l.qty_ratio || 1),
+        })),
+      );
+      setPendingTemplateId('');
+      setSelectedStepIdx(null);
+      markDirty();
+      showToast('Template applied.');
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : 'Unable to load template.');
+      setPendingTemplateId('');
+    }
+  };
+
+  const handleSaveAsTemplate = async () => {
+    setServerError('');
+    const { stepInputs, linkInputs } = toInputs();
+    const errs = validateRouting(stepInputs, linkInputs);
+    setCheckErrors(errs);
+    if (errs.length > 0) return;
+    if (!tplForm.code.trim() || !tplForm.name.trim()) {
+      setServerError('Template code and name are required.');
+      return;
+    }
+    setTplSaving(true);
+    try {
+      const res = await apiFetch<{ item: { id: string; code: string; name: string } }>(
+        '/api/masters/routing-templates/from-routing',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            code: tplForm.code.trim(),
+            name: tplForm.name.trim(),
+            steps: stepInputs,
+            links: linkInputs,
+          }),
+        },
+      );
+      setTemplates((prev) => [...prev, res.item]);
+      setShowSaveTplDialog(false);
+      setTplForm({ code: '', name: '' });
+      showToast(`Template ${res.item.code} saved.`);
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : 'Unable to save template.');
+    } finally {
+      setTplSaving(false);
+    }
   };
 
   const addLink = () => {
@@ -448,21 +645,42 @@ export function RoutingEditorDrawer({
         qty_ratio: 1,
       },
     ]);
+    markDirty();
   };
+
+  const requestClose = () => {
+    if (dirty && editable) {
+      setConfirmDiscard(true);
+    } else {
+      onClose();
+    }
+  };
+
+  const pendingDeleteStep = pendingDeleteIdx !== null ? steps[pendingDeleteIdx] : null;
+  const pendingDeleteCount = pendingDeleteStep ? countTouchingLinks(links, pendingDeleteStep.step_code) : 0;
 
   return (
     <Drawer
       open={open}
       title={`Routing — ${title}`}
-      widthClass="max-w-4xl"
-      onClose={onClose}
+      widthClass="max-w-[1100px]"
+      onClose={requestClose}
       footer={
         <>
           <button type="button" onClick={handleCheck} className={btnSecondaryCls}>
             Check routing
           </button>
-          <button type="button" onClick={onClose} className={btnSecondaryCls}>
-            Close
+          {editable && canSaveTemplate && ownerType !== 'Template' && (
+            <button
+              type="button"
+              onClick={() => setShowSaveTplDialog(true)}
+              className={btnSecondaryCls}
+            >
+              Save as template
+            </button>
+          )}
+          <button type="button" onClick={requestClose} className={btnSecondaryCls}>
+            Cancel
           </button>
           {editable && (
             <button type="button" disabled={saving} onClick={handleSave} className={btnPrimaryCls}>
@@ -475,7 +693,7 @@ export function RoutingEditorDrawer({
       {loading ? (
         <div className="text-xs text-[var(--mu)] py-8 text-center">Loading routing...</div>
       ) : (
-        <div className="flex flex-col gap-5 text-xs">
+        <div className="flex flex-col gap-4 text-xs">
           {serverError && (
             <div className="p-2.5 rounded border border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)]">{serverError}</div>
           )}
@@ -489,7 +707,7 @@ export function RoutingEditorDrawer({
             >
               {checkErrors.length === 0 ? (
                 <span className="inline-flex items-center gap-1.5 font-medium">
-                  <CheckCircle2 className="w-4 h-4" /> Routing passed all V1–V15 checks.
+                  <CheckCircle2 className="w-4 h-4" /> Routing is valid.
                 </span>
               ) : (
                 <ul className="m-0 pl-4 space-y-1">
@@ -503,24 +721,128 @@ export function RoutingEditorDrawer({
             </div>
           )}
 
-          {/* Steps */}
-          <section>
-            <div className="flex items-center justify-between mb-2">
-              <h3 className="text-sm font-semibold m-0">Steps ({steps.length})</h3>
-              {editable && (
-                <button type="button" onClick={addStep} className={btnSecondaryCls}>
-                  + Add step
-                </button>
-              )}
-            </div>
-            {steps.length === 0 ? (
-              <div className="p-4 border border-[var(--ln)] rounded text-[var(--mu)] text-center">
-                No routing steps yet. Add the first step to begin.
+          {/* Inline dialogs for Section 22.4 actions */}
+          {confirmDiscard && (
+            <div className="p-3 rounded border border-[var(--warn)] bg-[var(--warn-bg)] flex items-center justify-between gap-2">
+              <span className="font-medium">Discard your changes?</span>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setConfirmDiscard(false)} className={btnSecondaryCls}>Keep editing</button>
+                <button type="button" onClick={() => { setConfirmDiscard(false); setDirty(false); onClose(); }} className={btnPrimaryCls}>Discard</button>
               </div>
-            ) : (
-              <div className="flex flex-col gap-3">
-                {steps.map((s, idx) => (
-                  <div key={idx} className="border border-[var(--ln)] rounded p-3 bg-[var(--sf-2)] flex flex-col gap-2">
+            </div>
+          )}
+
+          {confirmAutoLink && (
+            <div className="p-3 rounded border border-[var(--warn)] bg-[var(--warn-bg)] flex items-center justify-between gap-2">
+              <span className="font-medium">Replace all links with a simple chain in the order shown?</span>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setConfirmAutoLink(false)} className={btnSecondaryCls}>Cancel</button>
+                <button type="button" onClick={handleAutoLinkConfirm} className={btnPrimaryCls}>Replace links</button>
+              </div>
+            </div>
+          )}
+
+          {pendingDeleteStep && (
+            <div className="p-3 rounded border border-[var(--bad)] bg-[var(--bad-bg)] flex items-center justify-between gap-2">
+              <span className="font-medium text-[var(--bad)]">
+                {formatDeleteStepConfirm(pendingDeleteStep.step_code, pendingDeleteCount)}
+              </span>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setPendingDeleteIdx(null)} className={btnSecondaryCls}>Cancel</button>
+                <button type="button" onClick={() => executeDeleteStep(pendingDeleteIdx!)} className="px-3 py-1.5 rounded bg-[var(--bad)] text-white font-semibold cursor-pointer">Delete</button>
+              </div>
+            </div>
+          )}
+
+          {pendingTemplateId && (
+            <div className="p-3 rounded border border-[var(--warn)] bg-[var(--warn-bg)] flex items-center justify-between gap-2">
+              <span className="font-medium">Replace the current steps?</span>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => setPendingTemplateId('')} className={btnSecondaryCls}>Cancel</button>
+                <button type="button" onClick={() => handleApplyTemplate(pendingTemplateId)} className={btnPrimaryCls}>Replace</button>
+              </div>
+            </div>
+          )}
+
+          {showSaveTplDialog && (
+            <div className="p-3 rounded border border-[var(--ln)] bg-[var(--sf-2)] flex flex-wrap items-end gap-2">
+              <label className="flex flex-col gap-1">
+                <span>Template code</span>
+                <input
+                  value={tplForm.code}
+                  onChange={(e) => setTplForm((p) => ({ ...p, code: e.target.value.toUpperCase() }))}
+                  placeholder="TPL-01"
+                  className={`${inputCls} w-32 font-num`}
+                />
+              </label>
+              <label className="flex flex-col gap-1 flex-1 min-w-44">
+                <span>Template name</span>
+                <input
+                  value={tplForm.name}
+                  onChange={(e) => setTplForm((p) => ({ ...p, name: e.target.value }))}
+                  placeholder="Laser > Bend > Weld"
+                  className={inputCls}
+                />
+              </label>
+              <button type="button" onClick={() => setShowSaveTplDialog(false)} className={btnSecondaryCls}>Cancel</button>
+              <button type="button" disabled={tplSaving} onClick={handleSaveAsTemplate} className={btnPrimaryCls}>
+                {tplSaving ? 'Saving...' : 'Save template'}
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,7fr)_minmax(240px,3fr)] gap-4 items-start">
+            <div className="flex flex-col gap-4 min-w-0">
+              {/* Steps */}
+              <section>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <h3 className="text-sm font-semibold m-0">Steps ({steps.length})</h3>
+                  {editable && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {ownerType !== 'Template' && (
+                        <select
+                          aria-label="Use template"
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) setPendingTemplateId(e.target.value);
+                          }}
+                          className="h-7 px-2 border border-[var(--ln)] rounded bg-[var(--sf)] text-xs"
+                        >
+                          <option value="">Use template…</option>
+                          {templates.map((t) => (
+                            <option key={t.id} value={t.id}>{t.code} — {t.name}</option>
+                          ))}
+                        </select>
+                      )}
+                      {steps.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmAutoLink(true)}
+                          className={`${btnSecondaryCls} inline-flex items-center gap-1`}
+                        >
+                          <Link2 className="w-3 h-3" /> Auto-link in order
+                        </button>
+                      )}
+                      <button type="button" onClick={addStep} className={btnSecondaryCls}>
+                        + Add step
+                      </button>
+                    </div>
+                  )}
+                </div>
+                {steps.length === 0 ? (
+                  <div className="p-4 border border-[var(--ln)] rounded text-[var(--mu)] text-center">
+                    No routing steps yet. Add the first step to begin.
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3">
+                    {steps.map((s, idx) => (
+                      <div
+                        key={idx}
+                        onClick={() => setSelectedStepIdx(idx)}
+                        className={`border rounded p-3 bg-[var(--sf-2)] flex flex-col gap-2 ${
+                          selectedStepIdx === idx ? 'border-[var(--info)] ring-1 ring-[var(--info)]' : 'border-[var(--ln)]'
+                        }`}
+                      >
                     <div className="grid grid-cols-2 sm:grid-cols-6 gap-2">
                       <label className="flex flex-col gap-1">
                         <span>Step code</span>
@@ -647,32 +969,62 @@ export function RoutingEditorDrawer({
                     <div className="pt-2 border-t border-[var(--ln)]">
                       <div className="flex items-center justify-between mb-1.5">
                         <span className="font-semibold text-[var(--mu)]">Crew</span>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           {editable && (
                             <button
                               type="button"
-                              onClick={() =>
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                markDirty();
                                 setSteps((prev) =>
                                   prev.map((x, i) =>
                                     i === idx
                                       ? { ...x, crew: [...x.crew, { skill_id: skills[0]?.id || '', role: 'Operator', count: 1, min_skill_level: 1 }] }
                                       : x,
                                   ),
-                                )
-                              }
+                                );
+                              }}
                               className="text-[var(--info)] hover:underline cursor-pointer"
                             >
                               + Add crew row
                             </button>
                           )}
                           {editable && (
-                            <button
-                              type="button"
-                              onClick={() => setSteps((prev) => prev.filter((_, i) => i !== idx))}
-                              className="text-[var(--bad)] inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Trash2 className="w-3 h-3" /> Remove step
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={(e) => { e.stopPropagation(); handleMoveStep(idx, -1); }}
+                                title="Move up"
+                                className="inline-flex items-center gap-0.5 text-[var(--mu)] hover:text-[var(--ink)] disabled:opacity-30 cursor-pointer"
+                              >
+                                <ArrowUp className="w-3 h-3" /> Move up
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === steps.length - 1}
+                                onClick={(e) => { e.stopPropagation(); handleMoveStep(idx, 1); }}
+                                title="Move down"
+                                className="inline-flex items-center gap-0.5 text-[var(--mu)] hover:text-[var(--ink)] disabled:opacity-30 cursor-pointer"
+                              >
+                                <ArrowDown className="w-3 h-3" /> Move down
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => { e.stopPropagation(); handleDuplicateStep(idx); }}
+                                title="Duplicate step"
+                                className="inline-flex items-center gap-0.5 text-[var(--info)] hover:underline cursor-pointer"
+                              >
+                                <Copy className="w-3 h-3" /> Duplicate step
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => { e.stopPropagation(); requestDeleteStep(idx); }}
+                                className="text-[var(--bad)] inline-flex items-center gap-1 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" /> Delete step
+                              </button>
+                            </>
                           )}
                         </div>
                       </div>
@@ -916,6 +1268,28 @@ export function RoutingEditorDrawer({
               </div>
             )}
           </section>
+
+          {/* Summary line (Section 22.4) */}
+          <div className="flex flex-wrap items-center gap-4 px-3 py-2 rounded border border-[var(--ln)] bg-[var(--sf-2)] text-xs font-medium">
+            <span className="font-num">Total standard minutes for 1 unit: {routingSummary.totalStdMinPerUnit}</span>
+            <span className="text-[var(--mu)]">|</span>
+            <span className="font-num">Longest chain: {routingSummary.longestChainSteps} steps</span>
+          </div>
+            </div>
+
+            {/* Visual Graph Preview (Section 22.4) */}
+            <div className="lg:sticky lg:top-0">
+              <RoutingGraphPreview
+                steps={graphSteps}
+                links={links}
+                selectedStepCode={selectedStepIdx !== null ? steps[selectedStepIdx]?.step_code : null}
+                onSelectStep={(code) => {
+                  const found = steps.findIndex((s) => s.step_code.trim().toUpperCase() === code.trim().toUpperCase());
+                  if (found >= 0) setSelectedStepIdx(found);
+                }}
+              />
+            </div>
+          </div>
         </div>
       )}
     </Drawer>

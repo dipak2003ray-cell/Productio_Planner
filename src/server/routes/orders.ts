@@ -7,11 +7,14 @@ import { requireAuth, requireCapability, requireCsrf } from '../auth/middleware.
 import { writeAuditLog } from '../audit.js';
 import { scanWorkbookForMacros } from '../import/importer.js';
 import {
+  checkOrderEditableFields,
+  deriveOrderHealth,
   derivePlanState,
   formatHoldChipText,
   toIstDateOnly,
   validateBatches,
   validateOrderImportRow,
+  validatePendingExpectedDate,
   type BatchDraft,
   type DeliveryMode,
   type OrderImportRowInput,
@@ -25,6 +28,7 @@ import {
   copyBomFromItemToOrderLine,
   copyRoutingToOrderLine,
   ensureJobAndBatches,
+  getBooleanSetting,
   getLiveScenarioId,
   holdOrderTx,
   releaseOrderTx,
@@ -305,7 +309,8 @@ ordersRouter.post('/orders/import/errors.xlsx', requireCapability('orders_edit',
     const ws = wb.addWorksheet('Import Errors');
     ws.addRow(['row_no', ...ORDER_IMPORT_COLUMNS, 'errors']);
     ws.getRow(1).font = { bold: true };
-    for (const r of errRows.filter((x) => Array.isArray(x.errors) && x.errors.length > 0)) {
+    const filteredErrRows = errRows.filter((x) => Array.isArray(x.errors) && x.errors.length > 0);
+    for (const r of filteredErrRows) {
       ws.addRow([
         r.row_no, r.customer_code, r.customer_po_no, r.order_date, r.priority,
         r.item_code, r.qty, r.due_date, r.unit_price ?? '', r.advance_received ?? '',
@@ -313,6 +318,13 @@ ordersRouter.post('/orders/import/errors.xlsx', requireCapability('orders_edit',
       ]);
     }
     const buf = await wb.xlsx.writeBuffer();
+    await writeAuditLog({
+      userId: req.user!.id,
+      entity: 'order_import_errors',
+      entityId: 'order_import_errors.xlsx',
+      action: 'Export',
+      after: { row_count: filteredErrRows.length },
+    });
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', 'attachment; filename="order_import_errors.xlsx"');
     res.send(Buffer.from(buf));
@@ -478,16 +490,96 @@ ordersRouter.post('/orders/bulk', async (req, res, next) => {
 });
 
 // ============================================================
+// Export selected orders CSV (Section 10.1)
+// ============================================================
+ordersRouter.post('/orders/export.csv', requireCapability('order_view', 'view'), async (req, res, next) => {
+  try {
+    const orderNos = Array.isArray(req.body?.order_nos)
+      ? req.body.order_nos.map((s: unknown) => String(s).trim()).filter(Boolean)
+      : [];
+    const params: unknown[] = [];
+    let whereSql = 'o.is_active = true';
+    if (orderNos.length > 0) {
+      params.push(orderNos.map((n: string) => n.toUpperCase()));
+      whereSql += ` AND UPPER(o.order_no) = ANY($1::text[])`;
+    }
+    const r = await query<Record<string, any>>(
+      `SELECT o.order_no, c.code AS customer_code, c.name AS customer_name, o.customer_po_no,
+              d.code AS division_code, o.order_date, o.confirmed_at, o.priority, o.order_type,
+              o.status, o.earliest_possible_finish,
+              (SELECT COUNT(*)::int FROM order_lines ol WHERE ol.order_id = o.id AND ol.is_active = true) AS line_count,
+              (SELECT MIN(ol.due_date) FROM order_lines ol WHERE ol.order_id = o.id AND ol.is_active = true) AS first_due_date,
+              (SELECT COALESCE(SUM(ol.qty * COALESCE(ol.unit_price_paise, 0)), 0)::bigint FROM order_lines ol WHERE ol.order_id = o.id AND ol.is_active = true) AS value_paise
+         FROM orders o
+         JOIN customers c ON c.id = o.customer_id
+         JOIN divisions d ON d.id = o.division_id
+        WHERE ${whereSql}
+        ORDER BY o.order_date DESC, o.order_no DESC`,
+      params,
+    );
+    const esc = (v: unknown) => {
+      const s = v === null || v === undefined ? '' : String(v);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const todayIst = toIstDateOnly(new Date());
+    const header = ['Order No', 'Customer Code', 'Customer', 'PO No', 'Division', 'Order Date', 'Confirmed Date', 'First Due', 'Predicted Finish', 'Days to Due', 'Health', 'Priority', 'Type', 'Lines', 'Status', 'Value INR'];
+    const lines = [header.join(',')];
+    for (const row of r.rows) {
+      const firstDue = dateStr(row.first_due_date);
+      const pred = dateStr(row.earliest_possible_finish);
+      const h = deriveOrderHealth(String(row.status), firstDue, pred, todayIst);
+      lines.push([
+        row.order_no,
+        row.customer_code,
+        row.customer_name,
+        row.customer_po_no || '',
+        row.division_code,
+        dateStr(row.order_date) || '',
+        row.confirmed_at ? toIstDateOnly(new Date(row.confirmed_at)) : '',
+        firstDue || '',
+        pred || '',
+        h.days_to_due ?? '',
+        h.health,
+        row.priority,
+        row.order_type,
+        row.line_count,
+        row.status,
+        (Number(row.value_paise || 0) / 100).toFixed(2),
+      ].map(esc).join(','));
+    }
+    await writeAuditLog({
+      userId: req.user!.id,
+      entity: 'orders',
+      entityId: orderNos.length > 0 ? orderNos.slice(0, 10).join(',') : 'all',
+      action: 'Export',
+      after: { count: r.rows.length },
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="orders_export.csv"');
+    res.send(lines.join('\r\n'));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ============================================================
 // Order List (Section 10.1)
 // ============================================================
 ordersRouter.get('/orders', requireCapability('order_view', 'view'), async (req, res, next) => {
   try {
     const search = String(req.query.search || '').trim();
-    const status = String(req.query.status || '').trim();
+    const statusRaw = String(req.query.status || '').trim();
+    const statuses = statusRaw ? statusRaw.split(',').map((s) => s.trim()).filter(Boolean) : [];
     const priority = String(req.query.priority || '').trim();
     const orderType = String(req.query.order_type || '').trim();
     const divisionId = String(req.query.division_id || '').trim();
+    const customerId = String(req.query.customer_id || '').trim();
     const pending = String(req.query.pending || '').trim();
+    const healthFilter = String(req.query.health || '').trim();
+    const orderFrom = String(req.query.order_from || '').trim();
+    const orderTo = String(req.query.order_to || '').trim();
+    const dueFrom = String(req.query.due_from || '').trim();
+    const dueTo = String(req.query.due_to || '').trim();
 
     const params: unknown[] = [];
     const where: string[] = ['o.is_active = true'];
@@ -495,9 +587,9 @@ ordersRouter.get('/orders', requireCapability('order_view', 'view'), async (req,
       params.push(`%${search.toLowerCase()}%`);
       where.push(`(LOWER(o.order_no) LIKE $${params.length} OR LOWER(c.name) LIKE $${params.length} OR LOWER(COALESCE(o.customer_po_no, '')) LIKE $${params.length})`);
     }
-    if (status) {
-      params.push(status);
-      where.push(`o.status = $${params.length}`);
+    if (statuses.length > 0) {
+      params.push(statuses);
+      where.push(`o.status = ANY($${params.length}::text[])`);
     }
     if (priority) {
       params.push(priority);
@@ -511,8 +603,24 @@ ordersRouter.get('/orders', requireCapability('order_view', 'view'), async (req,
       params.push(divisionId);
       where.push(`o.division_id = $${params.length}`);
     }
+    if (customerId) {
+      params.push(customerId);
+      where.push(`o.customer_id = $${params.length}`);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(orderFrom)) {
+      params.push(orderFrom);
+      where.push(`o.order_date >= $${params.length}::date`);
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(orderTo)) {
+      params.push(orderTo);
+      where.push(`o.order_date <= $${params.length}::date`);
+    }
 
-    const liveId = await getLiveScenarioId({ query });
+    const [liveId, defaultHoldKeep] = await Promise.all([
+      getLiveScenarioId({ query }),
+      getBooleanSetting({ query }, 'hold_keeps_slots', false),
+    ]);
+    const todayIst = toIstDateOnly(new Date());
 
     const r = await query<Record<string, any>>(
       `SELECT o.*, c.code AS customer_code, c.name AS customer_name, d.code AS division_code, d.name AS division_name,
@@ -528,10 +636,11 @@ ordersRouter.get('/orders', requireCapability('order_view', 'view'), async (req,
          FROM orders o
          JOIN customers c ON c.id = o.customer_id
          JOIN divisions d ON d.id = o.division_id
-        WHERE ${where.join(' AND ')}
-        ORDER BY o.created_at DESC`,
+        WHERE ${where.join(' AND ')}`,
       [...params, liveId],
     );
+
+    const healthRank: Record<string, number> = { Late: 0, 'At risk': 1, 'On track': 2, '—': 3 };
 
     const items = r.rows
       .map((row): Record<string, any> => {
@@ -549,11 +658,19 @@ ordersRouter.get('/orders', requireCapability('order_view', 'view'), async (req,
           })),
         );
 
+        const firstDue = dateStr(row.first_due_date);
+        const predictedFinish = dateStr(row.earliest_possible_finish);
+        const { health, days_to_due } = deriveOrderHealth(String(row.status), firstDue, predictedFinish, todayIst);
+
         return {
           ...row,
           order_date: dateStr(row.order_date),
-          first_due_date: dateStr(row.first_due_date),
-          earliest_possible_finish: dateStr(row.earliest_possible_finish),
+          confirmed_at: row.confirmed_at ? new Date(row.confirmed_at).toISOString() : null,
+          first_due_date: firstDue,
+          earliest_possible_finish: predictedFinish,
+          predicted_finish: predictedFinish,
+          days_to_due,
+          health,
           hold_until: row.hold_until ? new Date(row.hold_until).toISOString() : null,
           plan_state: planState,
           flags,
@@ -561,6 +678,9 @@ ordersRouter.get('/orders', requireCapability('order_view', 'view'), async (req,
         };
       })
       .filter((item) => {
+        if (dueFrom && (!item.first_due_date || item.first_due_date < dueFrom)) return false;
+        if (dueTo && (!item.first_due_date || item.first_due_date > dueTo)) return false;
+        if (healthFilter && item.health !== healthFilter) return false;
         if (!pending) return true;
         if (pending === 'bom') return item.any_bom_pending;
         if (pending === 'route') return item.any_route_pending;
@@ -568,9 +688,17 @@ ordersRouter.get('/orders', requireCapability('order_view', 'view'), async (req,
         if (pending === 'hold') return item.status === 'On hold';
         if (pending === 'any') return item.flags.length > 0;
         return true;
+      })
+      .sort((a, b) => {
+        const hr = (healthRank[a.health] ?? 9) - (healthRank[b.health] ?? 9);
+        if (hr !== 0) return hr;
+        const ad = a.first_due_date || '9999-12-31';
+        const bd = b.first_due_date || '9999-12-31';
+        if (ad !== bd) return ad.localeCompare(bd);
+        return String(b.order_no).localeCompare(String(a.order_no));
       });
 
-    res.json({ items });
+    res.json({ items, default_hold_keeps_slots: defaultHoldKeep });
   } catch (err) {
     next(err);
   }
@@ -608,17 +736,20 @@ ordersRouter.get('/orders/:orderNo', requireCapability('order_view', 'view'), as
       [order.id],
     );
 
-    const liveId = await getLiveScenarioId({ query });
+    const [liveId, defaultHoldKeep] = await Promise.all([
+      getLiveScenarioId({ query }),
+      getBooleanSetting({ query }, 'hold_keeps_slots', false),
+    ]);
     const lines = await Promise.all(
       linesRes.rows.map(async (l) => {
-        const [rOwner, bOwner, batchesRes, opsRes, matRes] = await Promise.all([
+        const [rOwner, bOwner, batchesRes, opsRes, matRes, stdRouteRes] = await Promise.all([
           resolveEffectiveRoutingOwner({ query }, l.id, l.item_id, order.order_type),
           resolveEffectiveBomOwner({ query }, l.id, l.item_id, order.order_type),
           l.job_id
             ? query(`SELECT * FROM batches WHERE job_id = $1 AND is_active = true ORDER BY batch_no ASC`, [l.job_id])
             : Promise.resolve({ rows: [] }),
-          query<{ status: string; has_sched: boolean }>(
-            `SELECT op.status,
+          query<{ status: string; actual_start: Date | null; has_sched: boolean }>(
+            `SELECT op.status, op.actual_start,
                     CASE WHEN os.planned_start IS NOT NULL AND os.planned_end IS NOT NULL THEN true ELSE false END AS has_sched
                FROM operations op
                JOIN batches b ON b.id = op.batch_id
@@ -633,7 +764,19 @@ ordersRouter.get('/orders/:orderNo', requireCapability('order_view', 'view'), as
                 [l.job_id],
               )
             : Promise.resolve({ rows: [{ short_cnt: 0 }] }),
+          query<{ cnt: number }>(
+            `SELECT COUNT(*)::int AS cnt FROM routing_steps WHERE owner_type = 'Item' AND owner_id = $1 AND is_active = true`,
+            [l.item_id],
+          ),
         ]);
+
+        const estRes = await query<{ est_hours: number }>(
+          `SELECT ROUND(COALESCE(SUM(setup_min + run_min_per_unit * $3), 0) / 60.0, 2)::float8 AS est_hours
+             FROM routing_steps WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`,
+          [rOwner.ownerType, rOwner.ownerId, Number(l.qty)],
+        );
+
+        const unstartedOpCount = opsRes.rows.filter((o) => !o.actual_start && !['Running', 'Paused', 'Completed', 'Cancelled'].includes(o.status)).length;
 
         return {
           ...l,
@@ -644,8 +787,11 @@ ordersRouter.get('/orders/:orderNo', requireCapability('order_view', 'view'), as
           route_expected_date: dateStr(l.route_expected_date),
           routing_step_count: rOwner.stepCount,
           routing_owner_type: rOwner.ownerType,
+          routing_est_hours: Number(estRes.rows[0]?.est_hours || 0),
+          has_standard_routing: Number(stdRouteRes.rows[0]?.cnt || 0) > 0,
           bom_line_count: bOwner.lineCount,
           bom_owner_type: bOwner.ownerType,
+          unstarted_op_count: unstartedOpCount,
           plan_state: derivePlanState(Boolean(l.route_pending), opsRes.rows.map((o) => ({ status: o.status, hasSchedule: o.has_sched }))),
           material_short_count: Number(matRes.rows[0]?.short_cnt || 0),
           batches: batchesRes.rows.map((b) => ({
@@ -673,6 +819,7 @@ ordersRouter.get('/orders/:orderNo', requireCapability('order_view', 'view'), as
         earliest_possible_finish: dateStr(order.earliest_possible_finish),
         hold_until: order.hold_until ? new Date(order.hold_until).toISOString() : null,
         hold_chip: order.status === 'On hold' ? formatHoldChipText(order.hold_until) : null,
+        default_hold_keeps_slots: defaultHoldKeep,
       },
       lines,
       flag_events: eventsRes.rows,
@@ -773,8 +920,16 @@ ordersRouter.patch('/orders/:orderNo', requireCapability('orders_edit', 'edit'),
     const d = parsed.data;
 
     await withTransaction(async (client) => {
-      const oRes = await client.query<{ id: string; status: string; order_type: string }>(
-        `SELECT id, status, order_type FROM orders WHERE UPPER(order_no) = UPPER($1) AND is_active = true`,
+      const oRes = await client.query<{
+        id: string;
+        status: string;
+        order_type: string;
+        customer_id: string;
+        order_date: Date | string;
+        division_id: string;
+      }>(
+        `SELECT id, status, order_type, customer_id, order_date, division_id
+           FROM orders WHERE UPPER(order_no) = UPPER($1) AND is_active = true`,
         [orderNo],
       );
       const order = oRes.rows[0];
@@ -783,7 +938,39 @@ ordersRouter.patch('/orders/:orderNo', requireCapability('orders_edit', 'edit'),
         throw new HttpError(409, 'order_locked', `Orders in status ${order.status} cannot be edited.`);
       }
 
+      const existingLinesRes = await client.query<{
+        id: string;
+        item_id: string;
+        qty: string;
+        unit_price_paise: number | null;
+      }>(
+        `SELECT id, item_id, qty, unit_price_paise FROM order_lines WHERE order_id = $1 AND is_active = true`,
+        [order.id],
+      );
+
+      const editCheck = checkOrderEditableFields(
+        {
+          status: order.status,
+          customer_id: order.customer_id,
+          order_date: dateStr(order.order_date) || '',
+          division_id: order.division_id,
+          order_type: order.order_type,
+          lines: existingLinesRes.rows.map((l) => ({
+            id: l.id,
+            item_id: l.item_id,
+            qty: Number(l.qty),
+            unit_price_paise: l.unit_price_paise !== null ? Number(l.unit_price_paise) : null,
+          })),
+        },
+        d,
+      );
+      if (!editCheck.ok) {
+        throw new HttpError(422, 'field_locked', editCheck.message);
+      }
+
       const nextType = d.order_type || order.order_type;
+      const typeChanged = order.status === 'Draft' && nextType !== order.order_type;
+
       await client.query(
         `UPDATE orders
             SET customer_id = COALESCE($2, customer_id),
@@ -812,6 +999,14 @@ ordersRouter.patch('/orders/:orderNo', requireCapability('orders_edit', 'edit'),
           req.user!.id,
         ],
       );
+
+      if (typeChanged && existingLinesRes.rows.length > 0) {
+        const lineIds = existingLinesRes.rows.map((l) => l.id);
+        await client.query(`UPDATE routing_steps SET is_active = false, updated_at = now(), updated_by = $2 WHERE owner_type = 'OrderLine' AND owner_id = ANY($1::uuid[]) AND is_active = true`, [lineIds, req.user!.id]);
+        await client.query(`UPDATE routing_links SET is_active = false, updated_at = now(), updated_by = $2 WHERE owner_type = 'OrderLine' AND owner_id = ANY($1::uuid[]) AND is_active = true`, [lineIds, req.user!.id]);
+        await client.query(`UPDATE step_crew SET is_active = false, updated_at = now(), updated_by = $2 WHERE owner_type = 'OrderLine' AND owner_id = ANY($1::uuid[]) AND is_active = true`, [lineIds, req.user!.id]);
+        await client.query(`UPDATE bom_lines SET is_active = false, updated_at = now(), updated_by = $2 WHERE owner_type = 'OrderLine' AND owner_id = ANY($1::uuid[]) AND is_active = true`, [lineIds, req.user!.id]);
+      }
 
       if (d.lines) {
         const keepIds = new Set(d.lines.filter((l) => l.id).map((l) => l.id!));
@@ -857,7 +1052,7 @@ ordersRouter.patch('/orders/:orderNo', requireCapability('orders_edit', 'edit'),
       }
 
       await writeAuditLog(
-        { userId: req.user!.id, entity: 'order', entityId: orderNo, action: 'Update', after: { order_type: nextType, lines: d.lines?.length } },
+        { userId: req.user!.id, entity: 'order', entityId: orderNo, action: 'Update', after: { order_type: nextType, type_changed: typeChanged, lines: d.lines?.length } },
         client,
       );
     });
@@ -1081,7 +1276,8 @@ ordersRouter.put('/orders/:orderNo/lines/:lineId/batches', requireCapability('pl
         parsed.data.batch_size ?? null, parsed.data.batch_count ?? null, req.user!.id,
       ),
     );
-    res.json({ ok: true });
+    const latestDue = drafts.reduce((max, b) => (b.due_date > max ? b.due_date : max), drafts[0].due_date);
+    res.json({ ok: true, line_due_date: latestDue });
   } catch (err) {
     if (sendHttpError(res, err)) return;
     next(err);
@@ -1195,7 +1391,7 @@ ordersRouter.get('/orders/:orderNo/flags', requireCapability('order_view', 'view
       res.status(404).json({ error: { code: 'not_found', message: `Order ${orderNo} not found.` } });
       return;
     }
-    const [linesRes, eventsRes] = await Promise.all([
+    const [linesRes, eventsRes, defaultHoldKeep] = await Promise.all([
       query(
         `SELECT ol.id, ol.line_no, i.code AS item_code, i.name AS item_name,
                 ol.bom_pending, ol.bom_pending_source, ol.bom_pending_note, ol.bom_expected_date, ol.bom_pending_since,
@@ -1212,8 +1408,9 @@ ordersRouter.get('/orders/:orderNo/flags', requireCapability('order_view', 'view
           WHERE fe.order_id = $1 AND fe.is_active = true ORDER BY fe.set_at DESC`,
         [order.id],
       ),
+      getBooleanSetting({ query }, 'hold_keeps_slots', false),
     ]);
-    res.json({ order, lines: linesRes.rows, events: eventsRes.rows });
+    res.json({ order: { ...order, default_hold_keeps_slots: defaultHoldKeep }, lines: linesRes.rows, events: eventsRes.rows });
   } catch (err) {
     next(err);
   }
@@ -1225,6 +1422,13 @@ ordersRouter.post('/order-lines/:id/flags/bom-pending', requireCapability('flags
     const active = Boolean(req.body?.active);
     const note = req.body?.note ? String(req.body.note).slice(0, 200) : null;
     const expectedDate = req.body?.expected_date || null;
+    if (active) {
+      const dateCheck = validatePendingExpectedDate(expectedDate);
+      if (!dateCheck.ok) {
+        res.status(422).json({ error: { code: 'invalid_expected_date', message: dateCheck.message } });
+        return;
+      }
+    }
 
     await withTransaction(async (client) => {
       const r = await client.query<{ id: string; order_id: string; order_type: string; item_id: string; bom_pending: boolean; bom_pending_source: string | null }>(
@@ -1279,6 +1483,14 @@ ordersRouter.post('/order-lines/:id/flags/route-pending', requireCapability('fla
     const active = Boolean(req.body?.active);
     const note = req.body?.note ? String(req.body.note).slice(0, 200) : null;
     const expectedDate = req.body?.expected_date || null;
+    const confirmRemoveOps = Boolean(req.body?.confirm_remove_ops);
+    if (active) {
+      const dateCheck = validatePendingExpectedDate(expectedDate);
+      if (!dateCheck.ok) {
+        res.status(422).json({ error: { code: 'invalid_expected_date', message: dateCheck.message } });
+        return;
+      }
+    }
 
     await withTransaction(async (client) => {
       const r = await client.query<{ id: string; order_id: string; order_type: string; item_id: string; route_pending: boolean; route_pending_source: string | null }>(
@@ -1298,6 +1510,43 @@ ordersRouter.post('/order-lines/:id/flags/route-pending', requireCapability('fla
       }
 
       if (active) {
+        const liveId = await getLiveScenarioId(client);
+        const unstartedRes = await client.query<{ op_id: string }>(
+          `SELECT op.id AS op_id
+             FROM operations op
+             JOIN batches b ON b.id = op.batch_id
+             JOIN jobs j ON j.id = b.job_id
+            WHERE j.order_line_id = $1
+              AND op.is_active = true
+              AND op.actual_start IS NULL
+              AND op.status IN ('Scheduled', 'Ready')`,
+          [lineId],
+        );
+        const unstartedCount = unstartedRes.rows.length;
+        if (unstartedCount > 0 && !confirmRemoveOps) {
+          throw new HttpError(
+            409,
+            'confirm_remove_ops',
+            `${unstartedCount} unstarted operations will be removed from the plan. Continue?`,
+            { unstarted_op_count: unstartedCount },
+          );
+        }
+        if (unstartedCount > 0) {
+          const opIds = unstartedRes.rows.map((row) => row.op_id);
+          if (liveId) {
+            await client.query(
+              `UPDATE operation_schedules SET is_active = false, updated_at = now(), updated_by = $2
+                WHERE operation_id = ANY($1::uuid[]) AND scenario_id = $3 AND is_active = true`,
+              [opIds, req.user!.id, liveId],
+            );
+          }
+          await client.query(
+            `UPDATE operations SET status = 'Unscheduled', updated_at = now(), updated_by = $2
+              WHERE id = ANY($1::uuid[])`,
+            [opIds, req.user!.id],
+          );
+        }
+
         await client.query(
           `UPDATE order_lines SET route_pending = true, route_pending_source = 'manual', route_pending_note = $2, route_expected_date = $3, route_pending_since = COALESCE(route_pending_since, now()), updated_at = now(), updated_by = $4 WHERE id = $1`,
           [lineId, note, expectedDate, req.user!.id],
@@ -1333,16 +1582,23 @@ ordersRouter.post('/order-lines/:id/flags/material', requireCapability('flags_ma
     const active = Boolean(req.body?.active);
     const note = req.body?.note ? String(req.body.note).slice(0, 200) : null;
     const expectedDate = req.body?.expected_date || null;
+    if (active) {
+      const dateCheck = validatePendingExpectedDate(expectedDate);
+      if (!dateCheck.ok) {
+        res.status(422).json({ error: { code: 'invalid_expected_date', message: dateCheck.message } });
+        return;
+      }
+    }
 
     await withTransaction(async (client) => {
-      const r = await client.query<{ id: string; order_id: string }>(
-        `SELECT id, order_id FROM order_lines WHERE id = $1 AND is_active = true`,
+      const r = await client.query<{ id: string; order_id: string; material_shortage_manual: boolean }>(
+        `SELECT id, order_id, material_shortage_manual FROM order_lines WHERE id = $1 AND is_active = true`,
         [lineId],
       );
       const line = r.rows[0];
       if (!line) throw new HttpError(404, 'not_found', 'Order line not found.');
 
-      if (!active) {
+      if (!active && !line.material_shortage_manual) {
         const shortRes = await client.query<{ cnt: number }>(
           `SELECT COUNT(*)::int AS cnt FROM material_requirements mr JOIN jobs j ON j.id = mr.job_id
             WHERE j.order_line_id = $1 AND mr.is_active = true AND mr.status = 'Short'`,

@@ -52,10 +52,10 @@ jobs:
       - name: Run migrations on app database
         run: npm run migrate
 
-      - name: Run all Stage 1, Stage 2 and Stage 3 tests (fail if any test is skipped)
+      - name: Run all Stage 1 to Stage 4 tests (fail if any test is skipped)
         run: |
           set -o pipefail
-          npx tsx --test --test-concurrency=1 --test-reporter=tap tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts tests/stage3.orders.test.ts | tee test-output.tap
+          npx tsx --test --test-concurrency=1 --test-reporter=tap tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts tests/stage3.orders.test.ts tests/stage4.planning.test.ts tests/api.smoke.db.test.ts | tee test-output.tap
           SKIPPED=$(grep -E '^# skipped ' test-output.tap | awk '{print $3}' || echo "0")
           if [ "${SKIPPED:-0}" != "0" ] || grep -q '# SKIP' test-output.tap; then
             echo "ERROR: One or more tests or suites were skipped. All tests must run."

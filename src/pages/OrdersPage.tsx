@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Plus, Upload, Flag, PauseCircle, PlayCircle, CheckCircle2, Send, Trash2 } from 'lucide-react';
+import { Plus, Upload, Download, Flag, PauseCircle, PlayCircle, CheckCircle2, Send, Trash2 } from 'lucide-react';
 import { apiFetch, formatPaiseToInr } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { formatIstShortDate } from '../shared/orders';
@@ -15,7 +15,11 @@ interface OrderRow {
   customer_po_no: string | null;
   division_code: string;
   order_date: string;
+  confirmed_at: string | null;
   first_due_date: string | null;
+  predicted_finish: string | null;
+  days_to_due: number | null;
+  health: 'Late' | 'At risk' | 'On track' | '—';
   priority: string;
   order_type: string;
   status: string;
@@ -31,12 +35,19 @@ interface OrderRow {
   has_material_short: boolean;
 }
 
+interface FilterOption { id: string; code: string; name: string; }
+
 const PLAN_STATE_LABEL: Record<string, string> = {
   not_planned: 'Not planned',
   partly_planned: 'Partly planned',
   planned: 'Planned',
   no_operations: 'No operations',
 };
+
+const ALL_STATUSES = [
+  'Draft', 'Confirmed', 'On hold', 'Released', 'In production',
+  'Ready to despatch', 'Completed', 'Partly despatched', 'Despatched', 'Closed', 'Cancelled',
+];
 
 export function OrdersPage() {
   const navigate = useNavigate();
@@ -47,28 +58,67 @@ export function OrdersPage() {
   const canHold = canEdit('hold_resume');
 
   const [orders, setOrders] = useState<OrderRow[]>([]);
+  const [defaultKeepSlots, setDefaultKeepSlots] = useState(false);
+  const [customers, setCustomers] = useState<FilterOption[]>([]);
+  const [divisions, setDivisions] = useState<FilterOption[]>([]);
   const [loading, setLoading] = useState(true);
+
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('');
+  const [statusFilters, setStatusFilters] = useState<string[]>([]);
+  const [customerFilter, setCustomerFilter] = useState('');
+  const [divisionFilter, setDivisionFilter] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('');
+  const [healthFilter, setHealthFilter] = useState('');
+  const [orderFrom, setOrderFrom] = useState('');
+  const [orderTo, setOrderTo] = useState('');
+  const [dueFrom, setDueFrom] = useState('');
+  const [dueTo, setDueTo] = useState('');
   const [typeFilter, setTypeFilter] = useState('');
   const [pendingFilter, setPendingFilter] = useState('');
+  const [showStatusPicker, setShowStatusPicker] = useState(false);
+
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [showImport, setShowImport] = useState(false);
   const [flagsOrderNo, setFlagsOrderNo] = useState<string | null>(null);
   const [holdTarget, setHoldTarget] = useState<OrderRow | null>(null);
+  const [bulkHoldOpen, setBulkHoldOpen] = useState(false);
+  const [resumeConfirmOrderNo, setResumeConfirmOrderNo] = useState<string | null>(null);
   const [bulkConfirmModal, setBulkConfirmModal] = useState(false);
   const [bulkResult, setBulkResult] = useState<{ succeeded: string[]; failed: { order_no: string; message: string }[] } | null>(null);
+
+  useEffect(() => {
+    Promise.all([
+      apiFetch<{ items: FilterOption[] }>('/api/masters/customers'),
+      apiFetch<{ items: FilterOption[] }>('/api/masters/divisions'),
+    ])
+      .then(([c, d]) => {
+        setCustomers(c.items || []);
+        setDivisions(d.items || []);
+      })
+      .catch(() => {
+        // Non-blocking filter metadata load
+      });
+  }, []);
 
   const load = () => {
     setLoading(true);
     const params = new URLSearchParams();
     if (search.trim()) params.set('search', search.trim());
-    if (statusFilter) params.set('status', statusFilter);
+    if (statusFilters.length > 0) params.set('status', statusFilters.join(','));
+    if (customerFilter) params.set('customer_id', customerFilter);
+    if (divisionFilter) params.set('division_id', divisionFilter);
+    if (priorityFilter) params.set('priority', priorityFilter);
+    if (healthFilter) params.set('health', healthFilter);
+    if (orderFrom) params.set('order_from', orderFrom);
+    if (orderTo) params.set('order_to', orderTo);
+    if (dueFrom) params.set('due_from', dueFrom);
+    if (dueTo) params.set('due_to', dueTo);
     if (typeFilter) params.set('order_type', typeFilter);
     if (pendingFilter) params.set('pending', pendingFilter);
-    apiFetch<{ items: OrderRow[] }>(`/api/orders?${params.toString()}`)
+    apiFetch<{ items: OrderRow[]; default_hold_keeps_slots?: boolean }>(`/api/orders?${params.toString()}`)
       .then((res) => {
         setOrders(res.items || []);
+        setDefaultKeepSlots(Boolean(res.default_hold_keeps_slots));
         setSelected(new Set());
       })
       .catch((err) => showToast(err instanceof Error ? err.message : 'Failed to load orders.', 'error'))
@@ -78,7 +128,7 @@ export function OrdersPage() {
   useEffect(() => {
     const t = window.setTimeout(load, 150);
     return () => window.clearTimeout(t);
-  }, [search, statusFilter, typeFilter, pendingFilter]);
+  }, [search, statusFilters, customerFilter, divisionFilter, priorityFilter, healthFilter, orderFrom, orderTo, dueFrom, dueTo, typeFilter, pendingFilter]);
 
   const toggleAll = (checked: boolean) => {
     setSelected(checked ? new Set(orders.map((o) => o.order_no)) : new Set());
@@ -93,13 +143,21 @@ export function OrdersPage() {
     });
   };
 
-  const runBulk = async (action: 'confirm' | 'release' | 'resume', mode?: 'mark_pending_if_missing' | 'confirm_complete_only') => {
+  const toggleStatusFilter = (st: string) => {
+    setStatusFilters((prev) => (prev.includes(st) ? prev.filter((x) => x !== st) : [...prev, st]));
+  };
+
+  const runBulk = async (
+    action: 'confirm' | 'release' | 'hold' | 'resume',
+    mode?: 'mark_pending_if_missing' | 'confirm_complete_only',
+    hold?: { reason: string; note: string | null; hold_until: string | null; keep_slots: boolean },
+  ) => {
     const order_nos = [...selected];
     if (!order_nos.length) return;
     try {
       const res = await apiFetch<{ succeeded: string[]; failed: { order_no: string; message: string }[] }>('/api/orders/bulk', {
         method: 'POST',
-        body: JSON.stringify({ action, order_nos, mode }),
+        body: JSON.stringify({ action, order_nos, mode, hold }),
       });
       setBulkConfirmModal(false);
       setBulkResult(res);
@@ -107,6 +165,37 @@ export function OrdersPage() {
       load();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Bulk action failed.', 'error');
+    }
+  };
+
+  const handleExportSelected = async () => {
+    const order_nos = [...selected];
+    try {
+      const csrf = document.cookie.match(/pp_csrf=([^;]+)/)?.[1]
+        ? decodeURIComponent(document.cookie.match(/pp_csrf=([^;]+)/)![1])
+        : '';
+      const res = await fetch('/api/orders/export.csv', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': csrf,
+        },
+        body: JSON.stringify({ order_nos }),
+      });
+      if (!res.ok) throw new Error('Failed to export orders.');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'orders_export.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast(`Exported ${order_nos.length || orders.length} order(s).`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to export orders.', 'error');
     }
   };
 
@@ -120,14 +209,23 @@ export function OrdersPage() {
     }
   };
 
-  const handleQuickResume = async (orderNo: string) => {
+  const handleConfirmResume = async () => {
+    if (!resumeConfirmOrderNo) return;
     try {
-      await apiFetch(`/api/orders/${encodeURIComponent(orderNo)}/resume`, { method: 'POST' });
-      showToast(`Order ${orderNo} resumed.`);
+      await apiFetch(`/api/orders/${encodeURIComponent(resumeConfirmOrderNo)}/resume`, { method: 'POST' });
+      showToast(`Order ${resumeConfirmOrderNo} resumed.`);
+      setResumeConfirmOrderNo(null);
       load();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not resume order.', 'error');
     }
+  };
+
+  const healthColor = (h: OrderRow['health']) => {
+    if (h === 'Late') return 'text-[var(--bad)] bg-[var(--bad-bg)] border-[var(--bad)]';
+    if (h === 'At risk') return 'text-[var(--warn)] bg-[var(--warn-bg)] border-[var(--warn)]';
+    if (h === 'On track') return 'text-[var(--ok)] bg-[var(--sf-2)] border-[var(--ln)]';
+    return 'text-[var(--mu)] border-transparent';
   };
 
   return (
@@ -138,68 +236,151 @@ export function OrdersPage() {
           <h1 className="text-lg font-semibold m-0">Orders</h1>
           <p className="text-xs text-[var(--mu)] m-0">Sales orders, Regular and Custom routing, batch plans, holds and pending flags.</p>
         </div>
-        {editable && (
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowImport(true)}
-              className="h-8 px-3 border border-[var(--ln)] rounded bg-[var(--sf)] hover:bg-[var(--muted-bg)] text-xs inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <Upload className="w-3.5 h-3.5" />
-              Import orders
-            </button>
-            <Link
-              to="/orders/new"
-              className="h-8 px-3 rounded bg-[var(--ac)] text-[var(--ac-ink)] text-xs font-semibold inline-flex items-center gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              New order
-            </Link>
-          </div>
-        )}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleExportSelected}
+            className="h-8 px-3 border border-[var(--ln)] rounded bg-[var(--sf)] hover:bg-[var(--muted-bg)] text-xs inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export CSV
+          </button>
+          {editable && (
+            <>
+              <button
+                type="button"
+                onClick={() => setShowImport(true)}
+                className="h-8 px-3 border border-[var(--ln)] rounded bg-[var(--sf)] hover:bg-[var(--muted-bg)] text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Import orders
+              </button>
+              <Link
+                to="/orders/new"
+                className="h-8 px-3 rounded bg-[var(--ac)] text-[var(--ac-ink)] text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                New order
+              </Link>
+            </>
+          )}
+        </div>
       </div>
 
       {/* Filters */}
-      <div className="flex flex-wrap items-center gap-2 p-2.5 bg-[var(--sf)] border border-[var(--ln)] rounded text-xs">
-        <input
-          type="search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search order no, customer, PO..."
-          className="h-8 px-2.5 border border-[var(--ln)] rounded bg-[var(--sf-2)] w-64"
-        />
-        <select
-          value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
-          className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
-        >
-          <option value="">All statuses</option>
-          {['Draft', 'Confirmed', 'On hold', 'Released', 'In production', 'Ready to despatch', 'Completed', 'Partly despatched', 'Despatched', 'Closed', 'Cancelled'].map((s) => (
-            <option key={s} value={s}>{s}</option>
-          ))}
-        </select>
-        <select
-          value={typeFilter}
-          onChange={(e) => setTypeFilter(e.target.value)}
-          className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
-        >
-          <option value="">All types</option>
-          <option value="Regular">Regular</option>
-          <option value="Custom">Custom</option>
-        </select>
-        <select
-          value={pendingFilter}
-          onChange={(e) => setPendingFilter(e.target.value)}
-          className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
-        >
-          <option value="">All flags</option>
-          <option value="any">Any flag / hold</option>
-          <option value="bom">BOM pending</option>
-          <option value="route">Route pending</option>
-          <option value="material">Material short</option>
-          <option value="hold">On hold</option>
-        </select>
-        <span className="ml-auto text-[var(--mu)] tabular-nums">{orders.length} order(s)</span>
+      <div className="flex flex-wrap items-end gap-2 p-2.5 bg-[var(--sf)] border border-[var(--ln)] rounded text-xs">
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Search</span>
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Order no, customer, PO..."
+            className="h-8 px-2.5 border border-[var(--ln)] rounded bg-[var(--sf-2)] w-48"
+          />
+        </label>
+
+        <div className="relative flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Status</span>
+          <button
+            type="button"
+            onClick={() => setShowStatusPicker((v) => !v)}
+            className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)] min-w-28 text-left cursor-pointer"
+          >
+            {statusFilters.length === 0 ? 'All statuses' : `${statusFilters.length} selected`}
+          </button>
+          {showStatusPicker && (
+            <div className="absolute top-14 left-0 z-20 w-48 p-2 bg-[var(--sf)] border border-[var(--ln)] rounded shadow-md flex flex-col gap-1 max-h-60 overflow-auto">
+              {ALL_STATUSES.map((s) => (
+                <label key={s} className="flex items-center gap-2 cursor-pointer text-[11px]">
+                  <input type="checkbox" checked={statusFilters.includes(s)} onChange={() => toggleStatusFilter(s)} />
+                  <span>{s}</span>
+                </label>
+              ))}
+              <button
+                type="button"
+                onClick={() => { setStatusFilters([]); setShowStatusPicker(false); }}
+                className="mt-1 pt-1 border-t border-[var(--ln)] text-[11px] text-[var(--ac)] text-left cursor-pointer"
+              >
+                Clear statuses
+              </button>
+            </div>
+          )}
+        </div>
+
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Customer</span>
+          <select value={customerFilter} onChange={(e) => setCustomerFilter(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+            <option value="">All customers</option>
+            {customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Division</span>
+          <select value={divisionFilter} onChange={(e) => setDivisionFilter(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+            <option value="">All divisions</option>
+            {divisions.map((d) => <option key={d.id} value={d.id}>{d.code}</option>)}
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Priority</span>
+          <select value={priorityFilter} onChange={(e) => setPriorityFilter(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+            <option value="">All</option>
+            {['Urgent', 'High', 'Normal', 'Low'].map((p) => <option key={p} value={p}>{p}</option>)}
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Health</span>
+          <select value={healthFilter} onChange={(e) => setHealthFilter(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+            <option value="">All</option>
+            <option value="Late">Late</option>
+            <option value="At risk">At risk</option>
+            <option value="On track">On track</option>
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Type</span>
+          <select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+            <option value="">All types</option>
+            <option value="Regular">Regular</option>
+            <option value="Custom">Custom</option>
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Flags</span>
+          <select value={pendingFilter} onChange={(e) => setPendingFilter(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+            <option value="">All flags</option>
+            <option value="any">Any flag / hold</option>
+            <option value="bom">BOM pending</option>
+            <option value="route">Route pending</option>
+            <option value="material">Material short</option>
+            <option value="hold">On hold</option>
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Order from</span>
+          <input type="date" value={orderFrom} onChange={(e) => setOrderFrom(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+        </label>
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Order to</span>
+          <input type="date" value={orderTo} onChange={(e) => setOrderTo(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+        </label>
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Due from</span>
+          <input type="date" value={dueFrom} onChange={(e) => setDueFrom(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+        </label>
+        <label className="flex flex-col gap-0.5">
+          <span className="text-[10px] text-[var(--mu)]">Due to</span>
+          <input type="date" value={dueTo} onChange={(e) => setDueTo(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+        </label>
+
+        <span className="ml-auto text-[var(--mu)] tabular-nums h-8 inline-flex items-center">{orders.length} order(s)</span>
       </div>
 
       {/* Bulk action bar */}
@@ -225,23 +406,44 @@ export function OrdersPage() {
             </button>
           )}
           {canHold && (
-            <button
-              type="button"
-              onClick={() => runBulk('resume')}
-              className="h-7 px-2.5 rounded border border-[var(--ln)] bg-[var(--sf)] hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
-            >
-              <PlayCircle className="w-3.5 h-3.5" /> Resume
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => setBulkHoldOpen(true)}
+                className="h-7 px-2.5 rounded border border-[var(--ln)] bg-[var(--sf)] hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <PauseCircle className="w-3.5 h-3.5" /> Hold selected
+              </button>
+              <button
+                type="button"
+                onClick={() => runBulk('resume')}
+                className="h-7 px-2.5 rounded border border-[var(--ln)] bg-[var(--sf)] hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <PlayCircle className="w-3.5 h-3.5" /> Resume
+              </button>
+            </>
           )}
+          <button
+            type="button"
+            onClick={handleExportSelected}
+            className="h-7 px-2.5 rounded border border-[var(--ln)] bg-[var(--sf)] hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" /> Export selected
+          </button>
         </div>
       )}
 
       {bulkResult && (
         <div className="p-2.5 bg-[var(--sf)] border border-[var(--ln)] rounded text-xs flex flex-col gap-1">
           <div className="flex items-center justify-between">
-            <strong>Last bulk result: {bulkResult.succeeded.length} succeeded, {bulkResult.failed.length} failed/skipped</strong>
+            <strong>Last bulk result: {bulkResult.succeeded.length} done, {bulkResult.failed.length} failed/skipped</strong>
             <button type="button" onClick={() => setBulkResult(null)} className="text-[var(--mu)] underline cursor-pointer">Dismiss</button>
           </div>
+          {bulkResult.succeeded.map((orderNo) => (
+            <div key={orderNo} className="text-[var(--ok)]">
+              <span className="font-num font-medium">{orderNo}</span>: Done
+            </div>
+          ))}
           {bulkResult.failed.map((f) => (
             <div key={f.order_no} className="text-[var(--bad)]">
               <span className="font-num font-medium">{f.order_no}</span>: {f.message}
@@ -265,10 +467,16 @@ export function OrdersPage() {
               <th className="px-2 py-2 font-semibold">Order No</th>
               <th className="px-2 py-2 font-semibold">Customer</th>
               <th className="px-2 py-2 font-semibold">PO No</th>
+              <th className="px-2 py-2 font-semibold">Division</th>
+              <th className="px-2 py-2 font-semibold">Order Date</th>
+              <th className="px-2 py-2 font-semibold">Confirmed</th>
               <th className="px-2 py-2 font-semibold">Type</th>
               <th className="px-2 py-2 font-semibold">Priority</th>
               <th className="px-2 py-2 font-semibold">Lines</th>
               <th className="px-2 py-2 font-semibold">First Due</th>
+              <th className="px-2 py-2 font-semibold">Predicted Finish</th>
+              <th className="px-2 py-2 font-semibold text-right">Days to Due</th>
+              <th className="px-2 py-2 font-semibold">Health</th>
               <th className="px-2 py-2 font-semibold">Status</th>
               <th className="px-2 py-2 font-semibold">Plan State</th>
               <th className="px-2 py-2 font-semibold">Flags</th>
@@ -279,11 +487,11 @@ export function OrdersPage() {
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={13} className="px-4 py-8 text-center text-[var(--mu)]">Loading orders...</td>
+                <td colSpan={19} className="px-4 py-8 text-center text-[var(--mu)]">Loading orders...</td>
               </tr>
             ) : orders.length === 0 ? (
               <tr>
-                <td colSpan={13} className="px-4 py-10 text-center text-[var(--mu)]">
+                <td colSpan={19} className="px-4 py-10 text-center text-[var(--mu)]">
                   No orders yet. Click <strong>New order</strong> or <strong>Import orders</strong> to get started.
                 </td>
               </tr>
@@ -293,17 +501,29 @@ export function OrdersPage() {
                   <td className="px-2 py-2">
                     <input type="checkbox" checked={selected.has(o.order_no)} onChange={() => toggleOne(o.order_no)} />
                   </td>
-                  <td className="px-2 py-2">
+                  <td className="px-2 py-2 whitespace-nowrap">
                     <Link to={`/orders/${encodeURIComponent(o.order_no)}/edit`} className="font-num font-semibold text-[var(--ac)] hover:underline">
                       {o.order_no}
                     </Link>
                   </td>
                   <td className="px-2 py-2">{o.customer_name}</td>
                   <td className="px-2 py-2 text-[var(--mu)]">{o.customer_po_no || '—'}</td>
+                  <td className="px-2 py-2 font-num">{o.division_code}</td>
+                  <td className="px-2 py-2 tabular-nums whitespace-nowrap">{o.order_date ? formatIstShortDate(o.order_date) : '—'}</td>
+                  <td className="px-2 py-2 tabular-nums whitespace-nowrap text-[var(--mu)]">{o.confirmed_at ? formatIstShortDate(o.confirmed_at) : '—'}</td>
                   <td className="px-2 py-2">{o.order_type}</td>
                   <td className="px-2 py-2">{o.priority}</td>
                   <td className="px-2 py-2 tabular-nums">{o.line_count}</td>
                   <td className="px-2 py-2 tabular-nums whitespace-nowrap">{o.first_due_date ? formatIstShortDate(o.first_due_date) : '—'}</td>
+                  <td className="px-2 py-2 tabular-nums whitespace-nowrap text-[var(--mu)]">{o.predicted_finish ? formatIstShortDate(o.predicted_finish) : '—'}</td>
+                  <td className={`px-2 py-2 tabular-nums text-right ${o.days_to_due !== null && o.days_to_due < 0 ? 'text-[var(--bad)] font-semibold' : ''}`}>
+                    {o.days_to_due !== null ? o.days_to_due : '—'}
+                  </td>
+                  <td className="px-2 py-2 whitespace-nowrap">
+                    <span className={`inline-block px-1.5 py-0.5 rounded border text-[11px] font-medium ${healthColor(o.health)}`}>
+                      {o.health}
+                    </span>
+                  </td>
                   <td className="px-2 py-2 font-medium whitespace-nowrap">{o.status}</td>
                   <td className="px-2 py-2 text-[var(--mu)] whitespace-nowrap">{PLAN_STATE_LABEL[o.plan_state] || o.plan_state}</td>
                   <td className="px-2 py-2">
@@ -339,7 +559,7 @@ export function OrdersPage() {
                       {canHold && o.status === 'On hold' && (
                         <button
                           type="button"
-                          onClick={() => handleQuickResume(o.order_no)}
+                          onClick={() => setResumeConfirmOrderNo(o.order_no)}
                           title="Resume order"
                           className="p-1 rounded text-[var(--ok)] hover:bg-[var(--muted-bg)] cursor-pointer"
                         >
@@ -402,15 +622,46 @@ export function OrdersPage() {
         </div>
       </Drawer>
 
+      {/* Resume confirm dialog */}
+      <Drawer
+        open={Boolean(resumeConfirmOrderNo)}
+        title="Resume order"
+        widthClass="max-w-sm"
+        onClose={() => setResumeConfirmOrderNo(null)}
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0">Resume order <strong className="font-num">{resumeConfirmOrderNo}</strong>?</p>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={() => setResumeConfirmOrderNo(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
+              Cancel
+            </button>
+            <button type="button" onClick={handleConfirmResume} className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">
+              Resume
+            </button>
+          </div>
+        </div>
+      </Drawer>
+
       <OrderImportModal open={showImport} onClose={() => setShowImport(false)} onImported={load} />
       <FlagsDrawer open={Boolean(flagsOrderNo)} orderNo={flagsOrderNo || ''} onClose={() => setFlagsOrderNo(null)} onChanged={load} />
       <HoldOrderModal
         open={Boolean(holdTarget)}
         orderNo={holdTarget?.order_no || ''}
         mode="create"
+        defaultKeepSlots={defaultKeepSlots}
         onClose={() => setHoldTarget(null)}
         onSaved={load}
+      />
+      <HoldOrderModal
+        open={bulkHoldOpen}
+        orderNo=""
+        mode="create"
+        defaultKeepSlots={defaultKeepSlots}
+        onClose={() => setBulkHoldOpen(false)}
+        onSaved={load}
+        onSubmitOverride={(payload) => runBulk('hold', undefined, payload)}
       />
     </div>
   );
 }
+

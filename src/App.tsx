@@ -19,6 +19,10 @@ import {
 } from './pages/MastersPages';
 import { OrdersPage } from './pages/OrdersPage';
 import { OrderFormPage } from './pages/OrderFormPage';
+import { MachineViewPage } from './pages/MachineViewPage';
+import { OrderViewPage } from './pages/OrderViewPage';
+import { ScheduleBoardPage } from './pages/ScheduleBoardPage';
+import { PlanningWorkspacePage } from './pages/PlanningWorkspacePage';
 import type { Capability } from './shared/rbac';
 
 function Guarded({ cap, children }: { cap: Capability; children: React.ReactNode }) {
@@ -53,8 +57,14 @@ export function App() {
     <AppShell>
       <Routes>
         <Route path="/" element={<DashboardPage />} />
+        <Route path="/planning" element={<Guarded cap="planning_workspace"><PlanningWorkspacePage /></Guarded>} />
+        <Route path="/schedule" element={<Guarded cap="schedule_board"><ScheduleBoardPage /></Guarded>} />
+        <Route path="/machines" element={<Guarded cap="machine_view"><MachineViewPage /></Guarded>} />
+        <Route path="/machines/:machineCode" element={<Guarded cap="machine_view"><MachineViewPage /></Guarded>} />
+        <Route path="/orders" element={<Navigate to="/orders/list" replace />} />
         <Route path="/orders/list" element={<Guarded cap="order_view"><OrdersPage /></Guarded>} />
         <Route path="/orders/new" element={<Guarded cap="orders_edit"><OrderFormPage /></Guarded>} />
+        <Route path="/orders/:orderNo" element={<Guarded cap="order_view"><OrderViewPage /></Guarded>} />
         <Route path="/orders/:orderNo/edit" element={<Guarded cap="order_view"><OrderFormPage /></Guarded>} />
         <Route path="/import" element={<Guarded cap="masters_plant"><ImportPage /></Guarded>} />
         <Route path="/masters/divisions" element={<Guarded cap="masters_plant"><DivisionsPage /></Guarded>} />

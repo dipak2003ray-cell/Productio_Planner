@@ -403,3 +403,122 @@ export function validateOrderImportRow(
 export function formatOrderNumber(year: number, seq: number): string {
   return `ORD-${year}-${String(seq).padStart(4, '0')}`;
 }
+
+/** Section 30.4.3: expected date on pending flags cannot be in the past (IST today). */
+export function validatePendingExpectedDate(
+  expectedDate: string | null | undefined,
+  now: Date = new Date(),
+): { ok: true } | { ok: false; message: string } {
+  if (!expectedDate) return { ok: true };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(expectedDate)) {
+    return { ok: false, message: 'Expected date must be a valid YYYY-MM-DD date.' };
+  }
+  const todayIst = toIstDateOnly(now);
+  if (expectedDate < todayIst) {
+    return { ok: false, message: 'Expected date cannot be in the past.' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Section 10.2 status-based editing rule for orders.
+ * - Draft: all fields editable.
+ * - Confirmed / Released: only priority, remarks, customer_po_no, advance_received_paise, and line due_date.
+ * - Later statuses: read-only.
+ */
+export interface OrderSnapshotForEditCheck {
+  status: string;
+  customer_id: string;
+  order_date: string;
+  division_id: string;
+  order_type: string;
+  lines: { id: string; item_id: string; qty: number; unit_price_paise: number | null }[];
+}
+
+export interface OrderPatchForEditCheck {
+  customer_id?: string;
+  order_date?: string;
+  division_id?: string;
+  order_type?: string;
+  lines?: { id?: string; item_id: string; qty: number; unit_price_paise?: number | null }[];
+}
+
+export function checkOrderEditableFields(
+  current: OrderSnapshotForEditCheck,
+  patch: OrderPatchForEditCheck,
+): { ok: true } | { ok: false; message: string } {
+  if (current.status === 'Draft') return { ok: true };
+  if (!['Confirmed', 'Released', 'On hold'].includes(current.status)) {
+    return { ok: false, message: `Orders in status ${current.status} cannot be edited.` };
+  }
+  if (patch.customer_id && patch.customer_id !== current.customer_id) {
+    return { ok: false, message: `Customer cannot be changed while order is ${current.status}.` };
+  }
+  if (patch.order_date && patch.order_date !== current.order_date) {
+    return { ok: false, message: `Order date cannot be changed while order is ${current.status}.` };
+  }
+  if (patch.division_id && patch.division_id !== current.division_id) {
+    return { ok: false, message: `Division cannot be changed while order is ${current.status}.` };
+  }
+  if (patch.order_type && patch.order_type !== current.order_type) {
+    return { ok: false, message: `Order type cannot be changed while order is ${current.status}.` };
+  }
+  if (patch.lines) {
+    if (patch.lines.length !== current.lines.length) {
+      return { ok: false, message: `Lines cannot be added or removed while order is ${current.status}.` };
+    }
+    const byId = new Map(current.lines.map((l) => [l.id, l]));
+    for (const pl of patch.lines) {
+      if (!pl.id || !byId.has(pl.id)) {
+        return { ok: false, message: `Lines cannot be added or removed while order is ${current.status}.` };
+      }
+      const cl = byId.get(pl.id)!;
+      if (pl.item_id !== cl.item_id) {
+        return { ok: false, message: `Line items cannot be changed while order is ${current.status}.` };
+      }
+      if (Math.abs(Number(pl.qty) - Number(cl.qty)) > 1e-6) {
+        return { ok: false, message: `Line quantities cannot be changed while order is ${current.status}.` };
+      }
+      const nextPrice = pl.unit_price_paise ?? null;
+      const curPrice = cl.unit_price_paise ?? null;
+      if (nextPrice !== curPrice) {
+        return { ok: false, message: `Line prices cannot be changed while order is ${current.status}.` };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/** Section 24.1 informational notices for routing steps with no BOM materials. */
+export function computeBomInfoWarnings(
+  steps: { step_code: string }[],
+  bomLines: { step_code: string }[],
+): string[] {
+  const used = new Set(bomLines.map((b) => (b.step_code || '').trim().toUpperCase()).filter(Boolean));
+  return steps
+    .filter((s) => !used.has((s.step_code || '').trim().toUpperCase()))
+    .map((s) => `Step ${s.step_code} has no material.`);
+}
+
+/** Section 10.1 derived order health and days to due. */
+export function deriveOrderHealth(
+  status: string,
+  firstDueDate: string | null,
+  predictedFinish: string | null,
+  todayIst: string = toIstDateOnly(new Date()),
+): { health: 'Late' | 'At risk' | 'On track' | '—'; days_to_due: number | null } {
+  if (!firstDueDate || ['Closed', 'Cancelled', 'Despatched'].includes(status)) {
+    return { health: '—', days_to_due: null };
+  }
+  const [y1, m1, d1] = todayIst.split('-').map(Number);
+  const [y2, m2, d2] = firstDueDate.split('-').map(Number);
+  const daysToDue = Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 86_400_000);
+  if (daysToDue < 0 || (predictedFinish && predictedFinish > firstDueDate)) {
+    return { health: 'Late', days_to_due: daysToDue };
+  }
+  if (daysToDue <= 3) {
+    return { health: 'At risk', days_to_due: daysToDue };
+  }
+  return { health: 'On track', days_to_due: daysToDue };
+}
+

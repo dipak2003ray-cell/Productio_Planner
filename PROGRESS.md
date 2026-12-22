@@ -1,6 +1,6 @@
 # Production Planner — Implementation Progress
 
-**Current Stage:** Stage 3 — Orders and Planning Documents (Complete; Stages 1 & 2 accepted; Stage 4 NOT started)
+**Current Stage:** Stage 4 — Planning Screens (Complete; Stages 1–3 accepted/complete; Stage 5 NOT started)
 
 ---
 
@@ -10,8 +10,8 @@
 | --- | --- | --- |
 | 1. Foundation | Schema & migrations (4), login & first Admin, 9 roles + RBAC (16), audit log, page frame & visual rules (6, 19), all master screens & Settings (14), blank templates & Go-live import (17.6, 17.7) | **Accepted (GitHub Actions passed; invite email deferred by approval)** |
 | 2. Engine | Pure TS scheduling engine, working calendar math, overlap/SS_FF links, setup families, crew pools, splits, DBR & backward placement, determinism, heuristic + local search | **Accepted (carry-over `R21b` completed & Section 24.8 corrected)** |
-| 3. Orders and planning documents | Sales orders (Regular & Custom), order numbering, order import, routing editor & stage-wise BOM, Plan batches (`R15`), Confirm/Release/Hold/Resume/Cancel, pending flags, A21/A22 hold jobs | **Complete (Stage 4 not started)** |
-| 4. Planning screens | Machine View, Order View, Schedule Board, Planning Workspace, What-If Scenarios, Saved Views | Not started |
+| 3. Orders and planning documents | Sales orders (Regular & Custom), order numbering, order import, routing editor & stage-wise BOM, Plan batches (`R15`), Confirm/Release/Hold/Resume/Cancel, pending flags, A21/A22 hold jobs | **Complete (Section 22.4 extras finished in Stage 4 turn)** |
+| 4. Planning screens | Machine View, Order View, Schedule Board, Planning Workspace, What-If Scenarios, Saved Views | **Complete (Stage 5 not started)** |
 | 5. Materials, people and constraint control | Material Check, Store Issue Queue, Purchase Follow-up, Leave/Pool Adjustments, Constraint & Buffer dashboard, Alerts A01–A23 | Not started |
 | 6. Shop floor and money | Operator My Tasks (EN/HI/BN), Supervisor board, Despatch, Costing & Cash Flow, Finance Close | Not started |
 | 7. Intelligence, hardening and go-live | KPIs, OTIF, Schedule Adherence, Reports, Security & Performance hardening, Cut-over go-live | Not started |
@@ -186,10 +186,10 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
 - **Partial / Missing Rules (with Target Stage):**
   - `R7` Named mode (individual shifts/leave/min_skill_level): **Stage 5**.
   - `R8` full time-phased `needed_by` table/queue UI: **Stage 5**.
-  - `R13` working-hours + Short/understaffed/Red-zone integration: **Stages 4–5**.
-  - `R15` (minimum batch qty): **Working in Stage 3** (`validateBatches`, single-batch exemption).
-  - `R17` (actual progress / despatch / closing rules): **Stage 6**.
-  - `R27–R30` (Planning Workspace proposal/accept/undo rules): **Stage 4**.
+  - `R13` (not-late + buffer window / short material / understaffed / Red buffer zone): **Working in Stage 4** (`computeBatchAtRiskR13` in `/src/engine/model.ts`, used by `recalculateLiveSchedule`).
+  - `R15` (minimum batch qty): **Working in Stage 3** (`validateBatches`, single-batch exemption; also enforced in Stage 4 `POST /batches/:batchId/split`).
+  - `R17` (live predicted-status rollup across moves/locks/downtime/assignments/saves/progress): **Working in Stage 4** (`buildR17Summary` in `/src/engine/model.ts` + `recalculateLiveSchedule` in `/src/server/planning/service.ts`); full despatch/close triggers complete in **Stage 6**.
+  - `R27–R30` (Planning Workspace available filter, Why-here templates, proposal expiry & concurrent edit skip, undo last save): **Working in Stage 4**.
   - `CP-SAT`: **Not built** (`solver_enabled = false` override).
 
 ### Spec / Test Discrepancies Flagged (No Expected Values Changed)
@@ -214,10 +214,60 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
   - Wired into `/src/App.tsx` and `/src/components/AppShell.tsx` (Orders nav item, global search link for orders, footer label `Stage 3 · Orders`).
 - **Scope boundaries kept:** No seed data; Despatch belongs to **Stage 6**; Planning Workspace (`/planning`) belongs to **Stage 4**.
 
-### Stage 3 Tests & Exact Counts
-- **`tests/stage3.orders.test.ts`:**
-  - **Pure unit & engine tests (always run):** **10 passed, 0 failed, 0 skipped** — covers `T27`, `T28`, `T29`, `T35` (`R15`), `T52`, status transitions (`5.1`/`30.3`), `24.2`/`D31` worked example (`250 → 258, 261, 266; 547.96 kg`), `10.3` order import validation, plan state/order numbering, and all 9 roles across Stage 3 capabilities.
-  - **Database integration suite (4 tests: numbering, `T46`/`T47`, `T48`/`T61`, `T49`/`T50`/`T51`, `T62`, executed inside rolled-back transactions):** Skipped locally only because `TEST_DATABASE_URL` is not injected in the command shell; enforced in GitHub Actions with `REQUIRE_DB_TESTS: "1"` and zero-skip check.
-- **Combined local run (`stage1.unit`, `stage2.engine`, `stage3.orders`):** **72 passed, 0 failed** (1 DB suite skipped locally due to unset `TEST_DATABASE_URL`).
+### Stage 3 Audit Fixes Applied
+- **`/src/shared/orders.ts`:** Added `validatePendingExpectedDate` (Section 30.4.3), `checkOrderEditableFields` (Section 10.2), `computeBomInfoWarnings` (Section 24.1), and `deriveOrderHealth` (Section 10.1).
+- **`/src/server/orders/service.ts`:** Synced `jobs.status` on Hold (`'On hold'`), Resume (`'Released'` or `'Planned'`), and Cancel (`'Cancelled'`) per Section 5.2; updated `saveOrderBatchesTx` to set `order_lines.due_date` and `jobs.due_date` to the latest batch due date per Section 25.2.
+- **`/src/server/routes/masters.ts`:** Enriched `GET /items` with `routing_step_count`, `routing_est_hours`, and `bom_line_count` for unsaved New Order lines.
+- **`/src/server/routes/orders.ts`:** Added `Export` audit entry on `POST /orders/import/errors.xlsx`; added `POST /orders/export.csv` (`order_view` + audit entry); enriched `GET /orders` with `confirmed_at`, `predicted_finish`, `days_to_due`, `health`, `default_hold_keeps_slots`, multi-select `status`, `customer_id`, `priority`, `health`, `order_from`/`order_to`, `due_from`/`due_to` filters and default Health + due-date sort; enriched `GET /orders/:orderNo` with `default_hold_keeps_slots` and per-line routing summaries; enforced `checkOrderEditableFields` in `PATCH /orders/:orderNo` (422 `field_locked`); soft-cleared `OrderLine` routing/BOM on `order_type` change in `Draft` (Section 22.1); returned `line_due_date` from batch save; validated `expected_date >= IST today` on pending flags; added `409 confirm_remove_ops` flow when marking Route pending on unstarted scheduled/ready ops; fixed manual vs auto material shortage clear guard (`!line.material_shortage_manual && autoShortCount > 0`).
+- **`/src/components/OrderModals.tsx`:** `BomEditorDrawer` (read-only `Unit`, `Check BOM`, `Standard material cost for 1 finished unit: ₹N`, `Add from item BOM` picker); `PlanBatchesModal` (`Total N of M` footer); `HoldOrderModal` (`Until I resume` / `Until a date`, `defaultKeepSlots`, bulk override, exact toasts); `FlagsDrawer` (Mark pending dialog, exact toasts & disabled auto-flag tooltips, inline `confirm_remove_ops`, `Define BOM` / `Define routing` links); `OrderImportModal` (`Back` button on preview, `'Created N orders.'` toast).
+- **`/src/pages/OrdersPage.tsx`:** Added `Division`, `Order Date`, `Confirmed`, `Predicted Finish`, `Days to Due`, `Health` columns; multi-select `Status`, `Customer`, `Division`, `Priority`, `Health`, `Order from/to`, `Due from/to` filters; `Export CSV`, bulk `Hold selected` & `Export selected`, `'Resume order <no>?'` confirm dialog, and per-order bulk result panel.
+- **`/src/pages/OrderFormPage.tsx`:** Enforced Section 10.2 status-based field lock; default `Division` from first item; read-only `Unit` column & routing/BOM summary under every item; per-line `Check earliest date` dialog (`Use this date` / `Close`); bottom `Cancel` button with dirty confirm & `'Draft saved.'` toast; Regular/Custom change confirm dialog; Custom `Start from` radio dialog (`Item standard`, `Routing template`, `Blank`); post-Release routing replace confirm; `'Standard (N steps)'` / `'Custom (N steps)'` / `'Not defined'` labels; `Resume order <no>?'` confirm dialog; wired `FlagsDrawer` and `BomEditorDrawer` props.
+
+### Stage 3 Known Missing / Deferred Items
+- **`RoutingEditorDrawer` (`src/pages/MastersPages.tsx`, Section 22.4 extras):** `Duplicate step`, `Move up` / `Move down`, `Auto-link in order`, `Use template`, `Save as template` inside drawer, visual graph preview, delete-step confirm dialog (`'Delete step <code> and its N links?'`), and summary lines (`'Total standard minutes for 1 unit: N'`, `'Longest chain: N steps'`).
+- **Routing templates seed data (Section 22.5):** The 3 sample templates are intentionally omitted per the strict zero-seed-data requirement.
+- **Later-stage modules:** Planning Workspace (`/planning`) → **Stage 4**; Material Check / Store Issue Queue / Purchase Follow-up (24.4–24.6) → **Stage 5**; Despatch (10.5–10.6) → **Stage 6**.
+
+### Stage 3 Tests & Exact Counts (Post-Audit)
+- **Combined local run (`stage1.unit`, `stage2.engine`, `stage3.orders`):** **76 passed, 0 failed, 0 individual tests skipped** across 14 suites (`tests/stage1.unit.test.ts`: 23; `tests/stage2.engine.test.ts`: 39; `tests/stage3.orders.test.ts`: 14 pure unit/engine tests).
+- **Database integration suite (`tests/stage3.orders.test.ts`, 6 tests: numbering, `T46`/`T47`, `T48`/`T61`, `T49`/`T50`/`T51`, `T62`, `5.2 & 25.2` job status & latest batch due date sync):** **1 suite skipped locally** because `TEST_DATABASE_URL` is not injected in the command shell (likewise `tests/stage1.db.test.ts`); enforced in GitHub Actions with `REQUIRE_DB_TESTS: "1"` and zero-skip check.
+- **Build & type check:** `compile_applet` (`vite build`) succeeded; `lint_applet` (`tsc --noEmit`) succeeded with 0 errors.
 - **Deferred Class E tests:** None among `T27–T29`, `T35`, `T46–T52`, `T61–T62` — all implemented and covered in Stage 3.
-- **CI (`.github/workflows/stage1-ci.yml`):** Updated to run `tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts tests/stage3.orders.test.ts` with `--test-concurrency=1`, `REQUIRE_DB_TESTS: "1"`, and failing if any test or suite skips.
+- **Earlier tests note:** `.git` is not present in this container, so no `git diff` against prior commits could be executed; Stage 1 & 2 test files were not edited during Stage 3.
+- **CI (`.github/workflows/stage1-ci.yml`):** Runs `tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts tests/stage3.orders.test.ts tests/stage4.planning.test.ts` with `--test-concurrency=1`, `REQUIRE_DB_TESTS: "1"`, and fails if any test or suite skips.
+
+---
+
+## Stage 4 — Planning Screens & Section 22.4 Completions
+
+### Section 22.4 Routing Editor Extras (Zero Sample Templates)
+- `/src/shared/routingGraph.ts` — pure helpers: `nextStepCode`, `duplicateStepAt`, `moveStepInList`, `autoLinkStepsInOrder`, `countTouchingLinks`, `formatDeleteStepConfirm` (`'Delete step <code> and its N links?'`), `computeRoutingSummary`, `computeRoutingLayout`.
+- `/src/components/RoutingGraphPreview.tsx` — reusable read-only SVG DAG preview (depth columns, parallel stacking, link labels, optional Constraint badge, click-to-select).
+- `/src/server/routes/masters.ts` — `POST /routing-templates/from-routing` (`masters_templates` RBAC, V1–V15 validation, audit log).
+- `/src/pages/MastersPages.tsx` — `RoutingEditorDrawer` updated with split layout + graph preview, `Duplicate step`, `Move up` / `Move down`, `Auto-link in order`, `Use template`, `Save as template`, delete-step confirmation, dirty cancel confirm, `'Routing is valid.'`, and summary lines.
+
+### Stage 4 Modules & Screens (Zero Seed Data)
+- **Migration:** `/src/server/db/migrations/003_stage4_planning.sql` — adds scenario publish metadata, `proposals`, `proposal_items`, `planning_saves`, and 5k-operation schedule indexes.
+- **Engine rules completed:** `computeBatchAtRiskR13` & `buildR17Summary` in `/src/engine/model.ts` (exported from `/src/engine/index.ts`).
+- **Shared pure helpers:** `/src/shared/planning.ts` — exact Section 7.5 `MOVE_MESSAGES`, `snapToMinutes`, `computeShiftTargets` (`T41`), `isOpAvailableForMachine` (`R27`/`T53`), `formatWhyHere` (`30.8`), `sequenceMachineCandidates` (`T54`), `loadZone`, `statusColorHex`.
+- **Backend & queue:**
+  - `/src/server/planning/service.ts` — dynamic DB calendar builder (zero hardcoding), `recalculateLiveSchedule` (`R17`), shared `validateAndMoveOperationTx` (`R1–R5`, `R7–R9` Supervisor override, `R18`, `T17` optimistic concurrency, `Schedule` audit), `executeAutoPlanComputation` (`planWithDbr` + `runLocalSearch`, `plan_runs` record, fallback `G1`), `generateProposalInDb`, `saveProposalTx` (`410` expiry / `T58` skip), `undoPlanningSaveTx` (`T55` 30-min), scenarios (`create`/`compare`/`publish`).
+  - `/src/server/planning/queue.ts` — PostgreSQL `jobs_queue` worker (duplicate active job guard, `'Planning... N seconds'` progress, cancel).
+  - `/src/server/routes/planning.ts` — mounted in `/src/server/app.ts`; covers Schedule Board, Day plan, Shift plan, Machine View & downtime CRUD, Operation drawer/move/lock/bulk-lock/unschedule/assignments, Auto-plan jobs, Scenarios, Saved Views (max 10/user), Order View/priority/expedite/close/progress/auto-assign-operators, batch split/merge, and Planning Workspace endpoints/proposals/saves.
+- **UI Components & Pages:**
+  - `/src/components/VirtualGantt.tsx` — row + horizontal time-range virtualised Gantt (32 px rows per `T85`), drag-and-drop snapped to `snap_minutes`, no resize handle, hatched downtime, Now/Due lines, ghost proposal bars, optional dependency arrows.
+  - `/src/components/OperationDrawer.tsx`, `/src/components/AutoPlanModal.tsx`.
+  - `/src/pages/MachineViewPage.tsx` (`/machines`, `/machines/:machineCode`), `/src/pages/OrderViewPage.tsx` (`/orders/:orderNo`, `?tab=...`, `RoutingGraphPreview`), `/src/pages/ScheduleBoardPage.tsx` (`/schedule`: Gantt 4 groupings, Day plan, Shift plan, scenarios, saved views, undo/redo), `/src/pages/PlanningWorkspacePage.tsx` (`/planning`: Machine by machine, Order-wise, Division-wise, 3 pools, machine queue marks, proposals, undo last save, filter presets).
+  - Wired routes, nav links, search targets, footer (`Stage 4 · Planning`), and keyboard shortcuts (`G M`, `G O`, `G S`, `G P`) in `/src/App.tsx` and `/src/components/AppShell.tsx`.
+
+### Stage 4 Tests & Exact Counts
+- **`tests/stage4.planning.test.ts`**: 17 pure unit/windowing/schema/contract-guard tests passing (`Section 22.4` helpers, `R13`, `R17`, `MOVE_MESSAGES`, `T41`, `T53`, `T54`, `snapToMinutes`, `loadZone`, `T85` 5,000-op virtualisation windowing, SQL schema guard, API contract regression guard) + DB integration & 5,000-op generated-data perf test (`rolled-back tx`, skipped locally without `TEST_DATABASE_URL`, mandatory in CI via `REQUIRE_DB_TESTS=1`).
+- **`tests/api.smoke.db.test.ts`**: Stages 1–4 full API smoke & end-to-end DB test (mandatory in CI via `REQUIRE_DB_TESTS=1`, skipped locally without `TEST_DATABASE_URL`). Generates isolated data directly in `TEST_DATABASE_URL` (zero seed data), checks auth (`401`) & role permissions (`403` Operator / `200` Store on `day-plan`), calls every Stages 1–4 API route failing on any `>= 500` or SQL `server_error`, tests Auto-plan end-to-end through `jobs_queue`, tests valid and invalid drag-and-drop moves (`R5`, `R2`, `R18`, `R3` + `Schedule` audit row), tests all schedule views (`Gantt`, `Day plan`, `Shift plan`, `Machine View`, `Order View`, `Planning Workspace`), and tests proposals/save/undo/cancel.
+- **CI workflow (`.github/workflows/stage1-ci.yml`):** Updated to run `tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts tests/stage3.orders.test.ts tests/stage4.planning.test.ts tests/api.smoke.db.test.ts` with `REQUIRE_DB_TESTS: "1"` and fail on any `# skipped != 0` or `# SKIP`.
+- **Stage 4 Audit Fixes Applied:**
+  - `src/server/planning/queue.ts` + `src/components/AutoPlanModal.tsx` + `src/pages/PlanningWorkspacePage.tsx`: fixed live-breaking `job_id` vs `id` mismatch on `POST /api/auto-plan` & `POST /api/planning/proposals` and aligned `progress_label`/`elapsed_seconds`/`note`/`toast` fields.
+  - `src/server/planning/service.ts`: exposed `holidays` from `buildMachineCalendarMap` into `buildEngineInputForScenario`; returned `note`, `late_orders`, `on_time_pct`, `setup_minutes`, `unscheduled` from `executeAutoPlanComputation`; computed real `utilisation_pct` & `load_by_group` in `generateProposalInDb`; raised `A08` alert on forced proposal save (`R29`); enforced owner/Admin check and post-save modification check (`422 'This save can no longer be undone.'`) in `undoPlanningSaveTx`.
+  - `src/server/routes/planning.ts`: fixed `GET /schedule/day-plan` RBAC to `day_plan` (Store access per 16.1); added `requireCapability` on `GET /jobs/:id` & `GET/POST/DELETE /saved-views`; added `writeAuditLog` on `POST /jobs/:id/cancel` & `POST/DELETE /saved-views`; enforced creator/Admin ownership on `GET/PATCH /planning/proposals/:id`; added `GET /planning/session`; validated R7 (skill match, `leaves`, overlap) in `POST /operations/:id/assignments`; computed real `load_pct`, `booked_h`, `free_h`, `next_free_slot`, `downtime_h` in `GET /planning/machines/queue` & `GET /planning/machines/:machineId/available`.
+- **Scope boundary:** Stage 5 (Materials/Store Issue Queue/Purchase Follow-up, Leave/Pool Adjustments, Constraint & Buffer dashboard, Alerts A01–A23) and Stage 6 (Shop floor My Tasks EN/HI/BN, Despatch, Costing) are **NOT started**.
+
+

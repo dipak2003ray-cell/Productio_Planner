@@ -4,7 +4,7 @@ import {
   Menu, Search, Bell, HelpCircle, ChevronDown, LayoutDashboard,
   CalendarDays, Sliders, FileText, Boxes, Users, ClipboardList,
   Settings, ShieldCheck, Upload, Database, GitBranch, Layers,
-  Factory, Clock, Building2, UserCheck, Package, AlertTriangle,
+  Factory, Clock, Building2, UserCheck, Package, AlertTriangle, Kanban,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
@@ -62,19 +62,39 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   }, [queryText]);
 
   useEffect(() => {
+    let gPending = false;
+    let gTimer: number | null = null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA' && document.activeElement?.tagName !== 'SELECT') {
+      const tag = document.activeElement?.tagName;
+      const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      if (e.key === '/' && !inField) {
         e.preventDefault();
         searchRef.current?.focus();
       } else if (e.key === 'Escape') {
         setSearchResults(null);
         setShowUserMenu(false);
         setShowHelp(false);
+      } else if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (gPending) {
+          gPending = false;
+          if (gTimer) window.clearTimeout(gTimer);
+          if (k === 'm') navigate('/machines');
+          else if (k === 'o') navigate('/orders/list');
+          else if (k === 's') navigate('/schedule');
+          else if (k === 'p') navigate('/planning');
+        } else if (k === 'g') {
+          gPending = true;
+          gTimer = window.setTimeout(() => { gPending = false; }, 900);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, []);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (gTimer) window.clearTimeout(gTimer);
+    };
+  }, [navigate]);
 
   const initials = (user?.name || 'U')
     .split(/\s+/)
@@ -152,9 +172,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         onClick={() => {
                           setSearchResults(null);
                           setQueryText('');
-                          if (group === 'machines') navigate('/masters/machines');
+                          if (group === 'machines') navigate(`/machines/${encodeURIComponent(hit.code)}`);
                           else if (group === 'items') navigate('/masters/items');
-                          else if (group === 'orders') navigate(`/orders/${encodeURIComponent(hit.code)}/edit`);
+                          else if (group === 'orders') navigate(`/orders/${encodeURIComponent(hit.code)}`);
                           else navigate('/orders/list');
                         }}
                         className="w-full text-left px-2 py-1 rounded hover:bg-[var(--muted-bg)] flex items-center justify-between cursor-pointer"
@@ -260,10 +280,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               {!collapsed && <span>Dashboard</span>}
             </Link>
           )}
+          {canView('planning_workspace') && (
+            <Link to="/planning" className={navLinkClass('/planning')} title="Planning Workspace">
+              <Sliders className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Planning</span>}
+            </Link>
+          )}
+          {canView('schedule_board') && (
+            <Link to="/schedule" className={navLinkClass('/schedule')} title="Schedule Board">
+              <Kanban className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Schedule Board</span>}
+            </Link>
+          )}
+          {canView('machine_view') && (
+            <Link to="/machines" className={navLinkClass('/machines')} title="Machine View">
+              <Factory className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Machine View</span>}
+            </Link>
+          )}
           {canView('order_view') && (
-            <Link to="/orders/list" className={navLinkClass('/orders/list')} title="Orders">
+            <Link to="/orders/list" className={navLinkClass('/orders/list')} title="Order View">
               <ClipboardList className="w-4 h-4 shrink-0" />
-              {!collapsed && <span>Orders</span>}
+              {!collapsed && <span>Order View</span>}
             </Link>
           )}
           {canView('masters_plant') && (
@@ -384,7 +422,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               <div className="mt-1 flex items-center gap-1.5">
                 <Sliders className="w-3 h-3" />
-                <span>Stage 3 · Orders</span>
+                <span>Stage 4 · Planning</span>
               </div>
             </div>
           )}
@@ -416,10 +454,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-xs">
           <dt className="font-num font-semibold">/</dt><dd>Focus global search</dd>
           <dt className="font-num font-semibold">Esc</dt><dd>Close open drawer or dialog</dd>
-          <dt className="font-num font-semibold">G M</dt><dd>Machine View (Stage 4)</dd>
-          <dt className="font-num font-semibold">G O</dt><dd>Order View (Stage 4)</dd>
-          <dt className="font-num font-semibold">G S</dt><dd>Schedule Board (Stage 4)</dd>
-          <dt className="font-num font-semibold">G P</dt><dd>Planning Workspace (Stage 4)</dd>
+          <dt className="font-num font-semibold">G M</dt><dd>Machine View</dd>
+          <dt className="font-num font-semibold">G O</dt><dd>Order View</dd>
+          <dt className="font-num font-semibold">G S</dt><dd>Schedule Board</dd>
+          <dt className="font-num font-semibold">G P</dt><dd>Planning Workspace</dd>
           <dt className="font-num font-semibold">G C</dt><dd>Constraint & Buffers (Stage 5)</dd>
         </dl>
       </Drawer>

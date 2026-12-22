@@ -1197,6 +1197,13 @@ export async function holdOrderTx(
     ],
   );
 
+  await client.query(
+    `UPDATE jobs SET status = 'On hold', updated_at = now(), updated_by = $2
+      WHERE order_line_id IN (SELECT id FROM order_lines WHERE order_id = $1 AND is_active = true)
+        AND is_active = true AND status <> 'Cancelled'`,
+    [order.id, userId],
+  );
+
   let releasedSlots = 0;
   if (!keepSlots) {
     const liveId = await getLiveScenarioId(client);
@@ -1355,6 +1362,15 @@ export async function resumeOrderTx(
     [order.id, restoreTo, userId],
   );
   await client.query(
+    `UPDATE jobs
+        SET status = CASE WHEN released_at IS NOT NULL THEN 'Released' ELSE 'Planned' END,
+            updated_at = now(),
+            updated_by = $2
+      WHERE order_line_id IN (SELECT id FROM order_lines WHERE order_id = $1 AND is_active = true)
+        AND is_active = true AND status = 'On hold'`,
+    [order.id, userId],
+  );
+  await client.query(
     `UPDATE order_flag_events
         SET cleared_at = $2, end_reason = $3, updated_at = now(), updated_by = $4
       WHERE order_id = $1 AND flag = 'on_hold' AND cleared_at IS NULL AND is_active = true`,
@@ -1405,6 +1421,12 @@ export async function cancelOrderTx(
   );
   await client.query(
     `UPDATE order_lines SET status = 'Cancelled', updated_at = now(), updated_by = $2 WHERE order_id = $1 AND is_active = true`,
+    [order.id, userId],
+  );
+  await client.query(
+    `UPDATE jobs SET status = 'Cancelled', updated_at = now(), updated_by = $2
+      WHERE order_line_id IN (SELECT id FROM order_lines WHERE order_id = $1)
+        AND is_active = true`,
     [order.id, userId],
   );
   await client.query(
@@ -1808,9 +1830,15 @@ export async function saveOrderBatchesTx(
     await client.query(`UPDATE batches SET is_active = false, updated_at = now(), updated_by = $2 WHERE id = $1`, [b.id, userId]);
   }
 
+  const latestBatchDueDate = batches.reduce((max, b) => (b.due_date > max ? b.due_date : max), batches[0].due_date);
+
   await client.query(
-    `UPDATE order_lines SET delivery_mode = $2, batch_size = $3, batch_count = $4, updated_at = now(), updated_by = $5 WHERE id = $1`,
-    [lineId, mode, batchSize, batchCount, userId],
+    `UPDATE order_lines SET delivery_mode = $2, batch_size = $3, batch_count = $4, due_date = $6, updated_at = now(), updated_by = $5 WHERE id = $1`,
+    [lineId, mode, batchSize, batchCount, userId, latestBatchDueDate],
+  );
+  await client.query(
+    `UPDATE jobs SET due_date = $2, updated_at = now(), updated_by = $3 WHERE id = $1`,
+    [jobId, latestBatchDueDate, userId],
   );
 
   for (const b of batches) {
@@ -1828,7 +1856,7 @@ export async function saveOrderBatchesTx(
       entity: 'batches',
       entityId: `${orderNo}:${lineId}`,
       action: 'Update',
-      after: { mode, batchCount: batches.length, batches },
+      after: { mode, batchCount: batches.length, latestBatchDueDate, batches },
     },
     client,
   );

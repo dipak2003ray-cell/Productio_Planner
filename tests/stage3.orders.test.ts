@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import pg from 'pg';
 import {
   canTransitionOrderStatus,
+  checkOrderEditableFields,
+  computeBomInfoWarnings,
   computeMaterialRequirementQty,
   computeQuantityFlow,
+  deriveOrderHealth,
   derivePlanState,
   formatHoldChipText,
   formatIstShortDate,
@@ -15,6 +18,7 @@ import {
   validateBatches,
   validateHoldRequest,
   validateOrderImportRow,
+  validatePendingExpectedDate,
 } from '../src/shared/orders.js';
 import { canEdit, canView } from '../src/shared/rbac.js';
 import type { Role } from '../src/shared/constants.js';
@@ -23,6 +27,7 @@ import { assertSeparateTestDatabase } from '../src/server/db/pool.js';
 import { runMigrations } from '../src/server/db/migrate.js';
 import {
   allocateOrderNumber,
+  cancelOrderTx,
   clearAutoBomPendingIfValid,
   clearAutoRoutePendingIfValid,
   confirmOrderTx,
@@ -31,6 +36,7 @@ import {
   resumeOrderTx,
   runHoldAutoExpiryJob,
   runHoldEndingSoonAlertJob,
+  saveOrderBatchesTx,
 } from '../src/server/orders/service.js';
 
 function makeMinimalEngineInput(): ScheduleInput {
@@ -248,6 +254,53 @@ describe('Stage 3 — Pure Unit & Engine Class E Tests', () => {
     assert.deepEqual(roles.filter((r) => canEdit(r, 'flags_bom_route')), ['Admin', 'Planner', 'Sales']);
     assert.deepEqual(roles.filter((r) => canEdit(r, 'flags_material')), ['Admin', 'Planner', 'Purchase']);
     assert.deepEqual(roles.filter((r) => canEdit(r, 'hold_resume')), ['Admin', 'Planner', 'Sales']);
+  });
+
+  it('Section 10.2 checkOrderEditableFields enforces Draft full edit, Confirmed/Released limited edit, and later read-only', () => {
+    const base = {
+      status: 'Confirmed',
+      customer_id: 'c1',
+      order_date: '2026-12-10',
+      division_id: 'd1',
+      order_type: 'Regular',
+      lines: [{ id: 'l1', item_id: 'i1', qty: 10, unit_price_paise: 1000 }],
+    };
+    assert.equal(checkOrderEditableFields({ ...base, status: 'Draft' }, { customer_id: 'c2' }).ok, true);
+    assert.equal(checkOrderEditableFields(base, { lines: [{ id: 'l1', item_id: 'i1', qty: 10, unit_price_paise: 1000 }] }).ok, true);
+    assert.equal(checkOrderEditableFields(base, { customer_id: 'c2' }).ok, false);
+    assert.equal(checkOrderEditableFields(base, { division_id: 'd2' }).ok, false);
+    assert.equal(checkOrderEditableFields(base, { order_date: '2026-12-11' }).ok, false);
+    assert.equal(checkOrderEditableFields(base, { order_type: 'Custom' }).ok, false);
+    assert.equal(checkOrderEditableFields(base, { lines: [{ id: 'l1', item_id: 'i2', qty: 10, unit_price_paise: 1000 }] }).ok, false);
+    assert.equal(checkOrderEditableFields(base, { lines: [{ id: 'l1', item_id: 'i1', qty: 12, unit_price_paise: 1000 }] }).ok, false);
+    assert.equal(checkOrderEditableFields(base, { lines: [{ id: 'l1', item_id: 'i1', qty: 10, unit_price_paise: 1200 }] }).ok, false);
+    assert.equal(checkOrderEditableFields({ ...base, status: 'In production' }, {}).ok, false);
+  });
+
+  it('Section 30.4.3 validatePendingExpectedDate rejects past IST dates and accepts today/future/null', () => {
+    const now = new Date('2026-12-15T10:00:00Z');
+    assert.equal(validatePendingExpectedDate(null, now).ok, true);
+    assert.equal(validatePendingExpectedDate('2026-12-15', now).ok, true);
+    assert.equal(validatePendingExpectedDate('2026-12-20', now).ok, true);
+    const past = validatePendingExpectedDate('2026-12-14', now);
+    assert.equal(past.ok, false);
+    if (!past.ok) assert.equal(past.message, 'Expected date cannot be in the past.');
+  });
+
+  it('Section 24.1 computeBomInfoWarnings reports steps with no material', () => {
+    const warnings = computeBomInfoWarnings(
+      [{ step_code: '10' }, { step_code: '20' }, { step_code: '30' }],
+      [{ step_code: '10' }, { step_code: '30' }],
+    );
+    assert.deepEqual(warnings, ['Step 20 has no material.']);
+  });
+
+  it('Section 10.1 deriveOrderHealth classifies Late, At risk, On track, and closed states', () => {
+    assert.deepEqual(deriveOrderHealth('Confirmed', '2026-12-14', null, '2026-12-15'), { health: 'Late', days_to_due: -1 });
+    assert.deepEqual(deriveOrderHealth('Confirmed', '2026-12-20', '2026-12-22', '2026-12-15'), { health: 'Late', days_to_due: 5 });
+    assert.deepEqual(deriveOrderHealth('Confirmed', '2026-12-18', null, '2026-12-15'), { health: 'At risk', days_to_due: 3 });
+    assert.deepEqual(deriveOrderHealth('Confirmed', '2026-12-25', null, '2026-12-15'), { health: 'On track', days_to_due: 10 });
+    assert.deepEqual(deriveOrderHealth('Closed', '2026-12-10', null, '2026-12-15'), { health: '—', days_to_due: null });
   });
 });
 
@@ -504,6 +557,67 @@ describe('Stage 3 — Database Integration Tests (requires TEST_DATABASE_URL)', 
       const r2 = await confirmOrderTx(client, missNo, f.userId, { markPendingIfMissing: true });
       assert.equal(r2.status, 'Confirmed');
       assert.equal(r2.pendingLines.length, 1);
+    });
+  });
+
+  it('Sections 5.2 & 25.2: syncs jobs.status on Hold/Resume/Cancel and updates line/job due_date to latest batch due date', async () => {
+    await withRollbackTx(async (client) => {
+      const f = await seedFixtureInTx(client);
+      const orderNo = await allocateOrderNumber(client, 2026);
+      const oId = (await client.query<{ id: string }>(
+        `INSERT INTO orders (order_no, customer_id, order_date, division_id, priority, status, order_type, created_by, updated_by)
+         VALUES ($1, $2, '2026-12-15', $3, 'Normal', 'Draft', 'Regular', $4, $4) RETURNING id`,
+        [orderNo, f.custId, f.divId, f.userId],
+      )).rows[0].id;
+      const lineId = (await client.query<{ id: string }>(
+        `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date, status, created_by, updated_by)
+         VALUES ($1, 1, $2, 100, 'nos', '2026-12-25', 'Draft', $3, $3) RETURNING id`,
+        [oId, f.fgCompleteId, f.userId],
+      )).rows[0].id;
+
+      await confirmOrderTx(client, orderNo, f.userId, { markPendingIfMissing: false });
+
+      // Section 25.2: latest batch due date updates order_lines.due_date & jobs.due_date
+      await saveOrderBatchesTx(
+        client,
+        orderNo,
+        lineId,
+        [
+          { batch_no: 1, qty: 40, due_date: '2026-12-24' },
+          { batch_no: 2, qty: 60, due_date: '2026-12-30' },
+        ],
+        'Custom schedule',
+        null,
+        2,
+        f.userId,
+      );
+      const dueCheck = await client.query<{ line_due: string; job_due: string; job_status: string }>(
+        `SELECT ol.due_date::text AS line_due, j.due_date::text AS job_due, j.status AS job_status
+           FROM order_lines ol JOIN jobs j ON j.order_line_id = ol.id WHERE ol.id = $1`,
+        [lineId],
+      );
+      assert.equal(dueCheck.rows[0].line_due, '2026-12-30');
+      assert.equal(dueCheck.rows[0].job_due, '2026-12-30');
+
+      // Section 5.2: Hold -> On hold, Resume -> Planned (since not released), Cancel -> Cancelled
+      const now = new Date('2026-12-15T10:00:00Z');
+      await holdOrderTx(client, orderNo, f.userId, { reason: 'customer_request', hold_until: null, keep_slots: false }, now);
+      assert.equal(
+        (await client.query<{ status: string }>(`SELECT status FROM jobs WHERE order_line_id = $1`, [lineId])).rows[0].status,
+        'On hold',
+      );
+
+      await resumeOrderTx(client, orderNo, f.userId, 'Resumed early', now);
+      assert.equal(
+        (await client.query<{ status: string }>(`SELECT status FROM jobs WHERE order_line_id = $1`, [lineId])).rows[0].status,
+        'Planned',
+      );
+
+      await cancelOrderTx(client, orderNo, f.userId);
+      assert.equal(
+        (await client.query<{ status: string }>(`SELECT status FROM jobs WHERE order_line_id = $1`, [lineId])).rows[0].status,
+        'Cancelled',
+      );
     });
   });
 });
