@@ -456,27 +456,38 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       await checkRoute(adminC, 'PATCH', `/api/downtime/${dtId}`, { note: 'smoke upd' });
       const dtDel = await checkRoute(adminC, 'DELETE', `/api/downtime/${dtId}`);
       assert.equal(dtDel.status, 204);
+      assert.equal(dtDel.text, '');
     }
 
     // Saved views + session
     const svCreate = await checkRoute(adminC, 'POST', '/api/saved-views', { name: `Smoke ${tag}`, kind: 'schedule', definition: { days: 7 } });
     assert.equal(svCreate.status, 201);
     const svId = String((svCreate.json.item as { id?: string })?.id || '');
-    await checkRoute(adminC, 'GET', '/api/saved-views?kind=schedule');
+    const svListBefore = await checkRoute(adminC, 'GET', '/api/saved-views?kind=schedule');
+    assert.equal(svListBefore.status, 200);
     if (svId) {
       const svDel = await checkRoute(adminC, 'DELETE', `/api/saved-views/${svId}`);
       assert.equal(svDel.status, 204);
+      assert.equal(svDel.text, '');
+      const svListAfter = await checkRoute(adminC, 'GET', '/api/saved-views?kind=schedule');
+      assert.equal(svListAfter.status, 200);
+      const remaining = (svListAfter.json.items as Array<{ id?: string }>) || [];
+      assert.ok(!remaining.some((v) => v.id === svId), 'Deleted saved view must not appear after refresh');
     }
     await checkRoute(adminC, 'GET', '/api/planning/session');
     await checkRoute(adminC, 'PUT', '/api/planning/session', { scenario_id: liveScenId, marks: [{ machine_id: mA1Id, mark: 'skipped' }] });
-    await checkRoute(adminC, 'POST', '/api/planning/session/reset', { scenario_id: liveScenId });
+    const sessReset = await checkRoute(adminC, 'POST', '/api/planning/session/reset', { scenario_id: liveScenId });
+    assert.equal(sessReset.status, 204);
+    assert.equal(sessReset.text, '');
 
     // Scenarios
     const scenCreate = await checkRoute(adminC, 'POST', '/api/scenarios', { name: `SmokeScen ${tag}`, based_on_scenario_id: liveScenId });
     const scenId = String((scenCreate.json.item as { id?: string })?.id || '');
     if (scenId) {
       await checkRoute(adminC, 'GET', `/api/scenarios/${scenId}/compare`);
-      await checkRoute(adminC, 'DELETE', `/api/scenarios/${scenId}`);
+      const scenDel = await checkRoute(adminC, 'DELETE', `/api/scenarios/${scenId}`);
+      assert.equal(scenDel.status, 204);
+      assert.equal(scenDel.text, '');
     }
 
     // Proposals + save + undo
@@ -705,6 +716,7 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     assert.equal(lvApply.status, 200);
     const lvDel = await checkRoute(adminC, 'DELETE', `/api/people/leaves/${lvId}`);
     assert.equal(lvDel.status, 204);
+    assert.equal(lvDel.text, '');
 
     // 8c. Constraint, Buffers, Rope & Campaigns
     const conOv = await checkRoute(adminC, 'GET', '/api/constraint/overview');

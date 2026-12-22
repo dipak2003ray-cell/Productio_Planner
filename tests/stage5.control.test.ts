@@ -800,6 +800,82 @@ describe('Stage 5 — Pure R8, R7, Campaigns, Constraint, Buffers & Alerts', () 
     const baseGates = ropeGates(input, plan(input, { rule: 'R14', oeeOn: true }));
     assert.deepEqual(dbr.ropeRelease, baseGates.release);
   });
+
+  it('apiFetch handles 204 empty responses without parsing JSON and saved-views delete refreshes cleanly', async () => {
+    const { apiFetch, deleteSavedViewAndRefresh } = await import('../src/lib/api.js');
+    const origFetch = globalThis.fetch;
+    try {
+      // 1) All 204 endpoints must succeed without calling res.json() or res.text()
+      const routes204 = [
+        ['/api/saved-views/sv-1', 'DELETE'],
+        ['/api/downtime/dt-1', 'DELETE'],
+        ['/api/scenarios/sc-1', 'DELETE'],
+        ['/api/people/leaves/lv-1', 'DELETE'],
+        ['/api/planning/session/reset', 'POST'],
+        ['/api/auth/logout', 'POST'],
+        ['/api/people/skills-matrix', 'PUT'],
+      ] as const;
+
+      for (const [path, method] of routes204) {
+        globalThis.fetch = (async () => ({
+          status: 204,
+          ok: true,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          json: async () => {
+            throw new Error(`Unexpected json() parse on 204 for ${path}`);
+          },
+          text: async () => {
+            throw new Error(`Unexpected text() parse on 204 for ${path}`);
+          },
+        })) as unknown as typeof fetch;
+
+        const out = await apiFetch(path, { method });
+        assert.equal(out, undefined, `${method} ${path} should resolve to undefined on 204`);
+      }
+
+      // 2) deleteSavedViewAndRefresh: DELETE -> 204 empty body, then GET /api/saved-views -> refreshed list
+      const store = [
+        { id: 'sv-1', name: 'View One', kind: 'schedule', definition: { days: 7 } },
+        { id: 'sv-2', name: 'View Two', kind: 'schedule', definition: { days: 14 } },
+      ];
+      const calls: Array<{ url: string; method: string }> = [];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method || 'GET').toUpperCase();
+        calls.push({ url, method });
+        if (method === 'DELETE' && url === '/api/saved-views/sv-1') {
+          const idx = store.findIndex((v) => v.id === 'sv-1');
+          if (idx >= 0) store.splice(idx, 1);
+          return {
+            status: 204,
+            ok: true,
+            headers: new Headers(),
+            json: async () => {
+              throw new Error('204 response has no JSON body');
+            },
+            text: async () => '',
+          } as unknown as Response;
+        }
+        if (method === 'GET' && url === '/api/saved-views?kind=schedule') {
+          return new Response(JSON.stringify({ items: store }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        throw new Error(`Unexpected fetch call: ${method} ${url}`);
+      }) as typeof fetch;
+
+      const refreshed = await deleteSavedViewAndRefresh<{ id: string; name: string }>('sv-1', 'schedule');
+      assert.deepEqual(calls, [
+        { url: '/api/saved-views/sv-1', method: 'DELETE' },
+        { url: '/api/saved-views?kind=schedule', method: 'GET' },
+      ]);
+      assert.equal(refreshed.length, 1);
+      assert.equal(refreshed[0].id, 'sv-2');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
 
 // Conditional DB integration tests (mandatory in CI via REQUIRE_DB_TESTS=1)

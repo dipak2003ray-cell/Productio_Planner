@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Sparkles, Check, Undo2, RotateCcw, Bookmark, Loader2 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { Sparkles, Check, Undo2, RotateCcw, Bookmark, Loader2, Trash2 } from 'lucide-react';
+import { apiFetch, deleteSavedViewAndRefresh, listSavedViews } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { VirtualGantt, type GanttBar, type GanttRow } from '../components/VirtualGantt';
 import { Drawer } from '../components/Drawer';
@@ -118,6 +118,7 @@ export function PlanningWorkspacePage() {
   const [acceptWarnings, setAcceptWarnings] = useState(false);
   const [latestSave, setLatestSave] = useState<{ id: string; created_at: string } | null>(null);
   const [presets, setPresets] = useState<FilterPreset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState('');
   const [showSavePreset, setShowSavePreset] = useState(false);
   const [presetName, setPresetName] = useState('');
 
@@ -169,8 +170,8 @@ export function PlanningWorkspacePage() {
 
   const loadPresets = async () => {
     try {
-      const res = await apiFetch<{ items: FilterPreset[] }>('/api/saved-views?kind=planning_filter');
-      setPresets(res.items || []);
+      const items = await listSavedViews<FilterPreset>('planning_filter');
+      setPresets(items);
     } catch {
       // non-fatal
     }
@@ -324,6 +325,18 @@ export function PlanningWorkspacePage() {
     }
   };
 
+  const handleDeletePreset = async (id: string) => {
+    if (!id) return;
+    try {
+      const refreshed = await deleteSavedViewAndRefresh<FilterPreset>(id, 'planning_filter');
+      setPresets(refreshed);
+      setSelectedPresetId('');
+      showToast('Filter preset deleted.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete preset.', 'error');
+    }
+  };
+
   const proposalGantt = useMemo(() => {
     if (!proposal || proposal.items.length === 0) return null;
     const machineMap = new Map<string, string>();
@@ -390,23 +403,37 @@ export function PlanningWorkspacePage() {
 
         <div className="ml-auto flex items-center gap-2">
           {presets.length > 0 && (
-            <select
-              defaultValue=""
-              onChange={(e) => {
-                const p = presets.find((x) => x.id === e.target.value);
-                if (!p) return;
-                if (p.definition.mode) setMode(p.definition.mode);
-                if (p.definition.pool) setPool(p.definition.pool);
-                if (typeof p.definition.showHeld === 'boolean') setShowHeld(p.definition.showHeld);
-                if (typeof p.definition.includePlanned === 'boolean') setIncludePlanned(p.definition.includePlanned);
-                if (typeof p.definition.respectMaterial === 'boolean') setRespectMaterial(p.definition.respectMaterial);
-                if (typeof p.definition.backward === 'boolean') setBackward(p.definition.backward);
-              }}
-              className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
-            >
-              <option value="">My filters...</option>
-              {presets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-            </select>
+            <>
+              <select
+                value={selectedPresetId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedPresetId(id);
+                  const p = presets.find((x) => x.id === id);
+                  if (!p) return;
+                  if (p.definition.mode) setMode(p.definition.mode);
+                  if (p.definition.pool) setPool(p.definition.pool);
+                  if (typeof p.definition.showHeld === 'boolean') setShowHeld(p.definition.showHeld);
+                  if (typeof p.definition.includePlanned === 'boolean') setIncludePlanned(p.definition.includePlanned);
+                  if (typeof p.definition.respectMaterial === 'boolean') setRespectMaterial(p.definition.respectMaterial);
+                  if (typeof p.definition.backward === 'boolean') setBackward(p.definition.backward);
+                }}
+                className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
+              >
+                <option value="">My filters...</option>
+                {presets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select>
+              {selectedPresetId && (
+                <button
+                  type="button"
+                  onClick={() => handleDeletePreset(selectedPresetId)}
+                  title="Delete selected filter preset"
+                  className="h-8 px-2 border border-[var(--bad)] text-[var(--bad)] rounded hover:bg-[var(--bad-bg)] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </>
           )}
           <button type="button" onClick={() => setShowSavePreset(true)} title="Save filter preset" className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] cursor-pointer">
             <Bookmark className="w-3.5 h-3.5" />

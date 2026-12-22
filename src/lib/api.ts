@@ -53,7 +53,7 @@ export async function apiFetch<T = unknown>(
   }
 
   const res = await fetch(path, { ...options, headers, credentials: 'include' });
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204 || res.status === 205) return undefined as T;
 
   const contentType = res.headers.get('content-type') || '';
   if (!res.ok) {
@@ -88,6 +88,19 @@ export async function apiFetch<T = unknown>(
     return (await res.json()) as T;
   }
   return (await res.text()) as T;
+}
+
+export async function listSavedViews<T>(kind: 'schedule' | 'planning_filter'): Promise<T[]> {
+  const res = await apiFetch<{ items: T[] }>(`/api/saved-views?kind=${encodeURIComponent(kind)}`);
+  return res.items || [];
+}
+
+export async function deleteSavedViewAndRefresh<T>(
+  id: string,
+  kind: 'schedule' | 'planning_filter',
+): Promise<T[]> {
+  await apiFetch<void>(`/api/saved-views/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  return listSavedViews<T>(kind);
 }
 
 export async function downloadWithAuth(path: string, filename: string): Promise<void> {

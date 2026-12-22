@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Play, Undo2, Redo2, Lock, Unlock, Plus, GitCompare, Upload, Trash2, Bookmark } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { apiFetch, deleteSavedViewAndRefresh, listSavedViews } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { VirtualGantt, type GanttBar, type GanttRow } from '../components/VirtualGantt';
 import { OperationDrawer } from '../components/OperationDrawer';
@@ -98,6 +98,7 @@ export function ScheduleBoardPage() {
   const [dayPlan, setDayPlan] = useState<DayPlanPayload | null>(null);
   const [shiftPlan, setShiftPlan] = useState<ShiftPlanPayload | null>(null);
   const [savedViews, setSavedViews] = useState<SavedView[]>([]);
+  const [selectedViewId, setSelectedViewId] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [drawerOpId, setDrawerOpId] = useState<string | null>(null);
   const [showAutoPlan, setShowAutoPlan] = useState(false);
@@ -126,8 +127,8 @@ export function ScheduleBoardPage() {
 
   const loadViews = async () => {
     try {
-      const res = await apiFetch<{ items: SavedView[] }>('/api/saved-views?kind=schedule');
-      setSavedViews(res.items || []);
+      const items = await listSavedViews<SavedView>('schedule');
+      setSavedViews(items);
     } catch {
       // non-fatal
     }
@@ -387,6 +388,18 @@ export function ScheduleBoardPage() {
     }
   };
 
+  const handleDeleteView = async (id: string) => {
+    if (!id) return;
+    try {
+      const refreshed = await deleteSavedViewAndRefresh<SavedView>(id, 'schedule');
+      setSavedViews(refreshed);
+      setSelectedViewId('');
+      showToast('Saved view deleted.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to delete view.', 'error');
+    }
+  };
+
   const windowStartMs = Date.parse(`${fromDate}T00:00:00+05:30`);
   const windowEndMs = windowStartMs + days * 86_400_000;
   const editable = canEdit('schedule_board');
@@ -476,21 +489,35 @@ export function ScheduleBoardPage() {
 
         <div className="ml-auto flex items-center gap-1.5">
           {savedViews.length > 0 && (
-            <select
-              defaultValue=""
-              onChange={(e) => {
-                const v = savedViews.find((x) => x.id === e.target.value);
-                if (!v) return;
-                if (v.definition.viewTab) setViewTab(v.definition.viewTab);
-                if (v.definition.groupBy) setGroupBy(v.definition.groupBy);
-                if (v.definition.days) setDays(v.definition.days);
-                if (typeof v.definition.showUnscheduled === 'boolean') setShowUnscheduled(v.definition.showUnscheduled);
-              }}
-              className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
-            >
-              <option value="">Saved views...</option>
-              {savedViews.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
-            </select>
+            <>
+              <select
+                value={selectedViewId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setSelectedViewId(id);
+                  const v = savedViews.find((x) => x.id === id);
+                  if (!v) return;
+                  if (v.definition.viewTab) setViewTab(v.definition.viewTab);
+                  if (v.definition.groupBy) setGroupBy(v.definition.groupBy);
+                  if (v.definition.days) setDays(v.definition.days);
+                  if (typeof v.definition.showUnscheduled === 'boolean') setShowUnscheduled(v.definition.showUnscheduled);
+                }}
+                className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
+              >
+                <option value="">Saved views...</option>
+                {savedViews.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
+              </select>
+              {selectedViewId && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteView(selectedViewId)}
+                  title="Delete selected saved view"
+                  className="h-8 px-2 border border-[var(--bad)] text-[var(--bad)] rounded hover:bg-[var(--bad-bg)] cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </>
           )}
           <button type="button" onClick={() => setShowSaveView(true)} title="Save view" className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] cursor-pointer">
             <Bookmark className="w-3.5 h-3.5" />

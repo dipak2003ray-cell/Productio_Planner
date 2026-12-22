@@ -1139,7 +1139,7 @@ planningRouter.delete('/scenarios/:id', requireCapability('schedule_board', 'edi
       await client.query(`UPDATE scenarios SET is_active = false, updated_at = now(), updated_by = $2 WHERE id = $1`, [req.params.id, req.user!.id]);
       await writeAuditLog({ userId: req.user!.id, entity: 'scenario', entityId: String(req.params.id), action: 'Delete', after: { name: s.name } }, client);
     });
-    res.json({ ok: true });
+    res.status(204).end();
   } catch (err) {
     sendHttpErr(res, err, next);
   }
@@ -1200,7 +1200,7 @@ planningRouter.delete('/saved-views/:id', requireCapability('planning_workspace'
     if (upd.rows.length > 0) {
       await writeAuditLog({ userId: req.user!.id, entity: 'saved_view', entityId: String(req.params.id), action: 'Delete', after: { name: upd.rows[0].name } });
     }
-    res.json({ ok: true });
+    res.status(204).end();
   } catch (err) {
     sendHttpErr(res, err, next);
   }
