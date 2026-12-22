@@ -2,12 +2,13 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { assertSeparateTestDatabase, query, getPool } from '../src/server/db/pool.js';
+import { assertSeparateTestDatabase, isDatabaseConfigured, query, getPool } from '../src/server/db/pool.js';
 import { runMigrations } from '../src/server/db/migrate.js';
 import { createApiApp } from '../src/server/app.js';
 import { hashPassword, hashToken } from '../src/server/auth/password.js';
 import { SESSION_COOKIE_NAME, CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '../src/server/auth/cookies.js';
 import { processPlanningJob } from '../src/server/planning/queue.js';
+import { cleanTestDatabase, restoreDatabaseUrlEnv } from './helpers/cleanTestDb.js';
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
 const requireDbTests = process.env.REQUIRE_DB_TESTS === '1';
@@ -55,6 +56,8 @@ function nextWeekdayIso(daysAhead = 2): string {
 }
 
 describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DATABASE_URL)', { skip: !testDbUrl ? 'TEST_DATABASE_URL is not configured in Secrets.' : false }, () => {
+  const origDbUrl = process.env.DATABASE_URL;
+  let dbVerified = false;
   let server: http.Server | null = null;
   let baseUrl = '';
 
@@ -88,15 +91,25 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
   }
 
   after(async () => {
-    if (server) {
-      await new Promise<void>((resolve) => server!.close(() => resolve()));
-      server = null;
+    try {
+      if (server) {
+        await new Promise<void>((resolve) => server!.close(() => resolve()));
+        server = null;
+      }
+      if (testDbUrl && isDatabaseConfigured()) {
+        await getPool().end().catch(() => {});
+      }
+      if (dbVerified) {
+        await cleanTestDatabase(origDbUrl);
+      }
+    } finally {
+      restoreDatabaseUrlEnv(origDbUrl);
     }
-    if (testDbUrl) await getPool().end().catch(() => {});
   });
 
   it('exercises every Stages 1–4 route with zero 500/SQL errors, Auto-plan queue, drag-drop moves, and all schedule views', async () => {
     assertSeparateTestDatabase();
+    dbVerified = true;
     process.env.DATABASE_URL = testDbUrl;
     await runMigrations();
 
@@ -168,8 +181,8 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       [`SMK-J-${tag}`, lineId, dueStr, adminA.userId],
     )).rows[0].id;
     const batchId = (await query<{ id: string }>(
-      `INSERT INTO batches (job_id, batch_code, qty, due_date, status, created_by, updated_by)
-       VALUES ($1, $2, 50, $3::date, 'Planned', $4, $4) RETURNING id`,
+      `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status, created_by, updated_by)
+       VALUES ($1, 1, $2, 50, $3::date, 'Planned', $4, $4) RETURNING id`,
       [jobIdDb, `SMK-B1-${tag}`, dueStr, adminA.userId],
     )).rows[0].id;
     const op1Id = (await query<{ id: string }>(
@@ -262,7 +275,7 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
 
     // 3. Orders (adminB)
     await checkRoute(adminB, 'GET', '/api/orders/import/template.xlsx');
-    await checkRoute(adminB, 'GET', '/api/orders/export.csv');
+    await checkRoute(adminB, 'POST', '/api/orders/export.csv', { order_nos: [ordNo] });
     await checkRoute(adminB, 'GET', '/api/orders');
     await checkRoute(adminB, 'GET', `/api/orders/${ordNo}`);
     await checkRoute(adminB, 'GET', `/api/orders/${ordNo}/flags`);

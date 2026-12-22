@@ -1,8 +1,9 @@
-import { describe, it } from 'node:test';
+import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { assertSeparateTestDatabase, query } from '../src/server/db/pool.js';
+import { assertSeparateTestDatabase, getPool, isDatabaseConfigured, query } from '../src/server/db/pool.js';
 import { runMigrations } from '../src/server/db/migrate.js';
 import { hashPassword, verifyPassword } from '../src/server/auth/password.js';
+import { cleanTestDatabase, restoreDatabaseUrlEnv } from './helpers/cleanTestDb.js';
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
 const requireDbTests = process.env.REQUIRE_DB_TESTS === '1';
@@ -12,8 +13,25 @@ if (requireDbTests && !testDbUrl) {
 }
 
 describe('Stage 1 — Database Integration Tests (requires TEST_DATABASE_URL)', { skip: !testDbUrl ? 'TEST_DATABASE_URL is not configured in Secrets.' : false }, () => {
+  const origDbUrl = process.env.DATABASE_URL;
+  let dbVerified = false;
+
+  after(async () => {
+    try {
+      if (testDbUrl && isDatabaseConfigured()) {
+        await getPool().end().catch(() => {});
+      }
+      if (dbVerified) {
+        await cleanTestDatabase(origDbUrl);
+      }
+    } finally {
+      restoreDatabaseUrlEnv(origDbUrl);
+    }
+  });
+
   it('refuses to run against DATABASE_URL and runs idempotent migrations', async () => {
     assertSeparateTestDatabase();
+    dbVerified = true;
     process.env.DATABASE_URL = testDbUrl;
     await runMigrations();
     await runMigrations();

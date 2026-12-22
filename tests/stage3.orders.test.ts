@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test';
+import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import pg from 'pg';
 import {
@@ -23,8 +23,9 @@ import {
 import { canEdit, canView } from '../src/shared/rbac.js';
 import type { Role } from '../src/shared/constants.js';
 import { plan, type ScheduleInput } from '../src/engine/index.js';
-import { assertSeparateTestDatabase } from '../src/server/db/pool.js';
+import { assertSeparateTestDatabase, getPool, isDatabaseConfigured } from '../src/server/db/pool.js';
 import { runMigrations } from '../src/server/db/migrate.js';
+import { restoreDatabaseUrlEnv } from './helpers/cleanTestDb.js';
 import {
   allocateOrderNumber,
   cancelOrderTx,
@@ -319,16 +320,19 @@ async function withRollbackTx(fn: (client: pg.PoolClient) => Promise<void>) {
   const prevUrl = process.env.DATABASE_URL;
   process.env.DATABASE_URL = testDbUrl;
   const pool = new pg.Pool({ connectionString: testDbUrl });
-  const client = await pool.connect();
+  let client: pg.PoolClient | null = null;
   try {
     await runMigrations();
+    client = await pool.connect();
     await client.query('BEGIN');
     await fn(client);
-    await client.query('ROLLBACK');
   } finally {
-    client.release();
-    await pool.end();
-    process.env.DATABASE_URL = prevUrl;
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+      client.release();
+    }
+    await pool.end().catch(() => {});
+    restoreDatabaseUrlEnv(prevUrl);
   }
 }
 
@@ -371,6 +375,12 @@ async function seedFixtureInTx(client: pg.PoolClient) {
 }
 
 describe('Stage 3 — Database Integration Tests (requires TEST_DATABASE_URL)', { skip: !testDbUrl ? 'TEST_DATABASE_URL is not configured in Secrets.' : false }, () => {
+  after(async () => {
+    if (testDbUrl && isDatabaseConfigured()) {
+      await getPool().end().catch(() => {});
+    }
+  });
+
   it('allocates sequential order numbers and never reuses deleted Draft numbers', async () => {
     await withRollbackTx(async (client) => {
       const no1 = await allocateOrderNumber(client, 2026);

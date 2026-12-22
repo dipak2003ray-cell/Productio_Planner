@@ -320,10 +320,19 @@ describe('Stage 4 — DB integration & 5,000-op performance', { skip: !hasTestDb
     if (!hasTestDb) {
       assert.fail('TEST_DATABASE_URL is required when REQUIRE_DB_TESTS=1');
     }
+    const { assertSeparateTestDatabase, getPool, isDatabaseConfigured } = await import('../src/server/db/pool.js');
+    const { runMigrations } = await import('../src/server/db/migrate.js');
+    const { restoreDatabaseUrlEnv } = await import('./helpers/cleanTestDb.js');
     const { Pool } = await import('pg');
+
+    assertSeparateTestDatabase();
+    const origDbUrl = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
     const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
-    const client = await pool.connect();
+    let client: import('pg').PoolClient | null = null;
     try {
+      await runMigrations();
+      client = await pool.connect();
       await client.query('BEGIN');
 
       // Check Stage 4 tables exist
@@ -361,7 +370,7 @@ describe('Stage 4 — DB integration & 5,000-op performance', { skip: !hasTestDb
       );
       const mgId = mgRes.rows[0].id;
       const custRes = await client.query<{ id: string }>(
-        `INSERT INTO customers (code, name, priority_class) VALUES ('PERF-C', 'Perf Customer', 'Standard') RETURNING id`,
+        `INSERT INTO customers (code, name, priority_class) VALUES ('PERF-C', 'Perf Customer', 'B') RETURNING id`,
       );
       const itemRes = await client.query<{ id: string }>(
         `INSERT INTO items (code, name, item_type, uom, division_id) VALUES ('PERF-I', 'Perf Item', 'FG', 'nos', $1) RETURNING id`,
@@ -448,14 +457,16 @@ describe('Stage 4 — DB integration & 5,000-op performance', { skip: !hasTestDb
       assert.ok(qRes.rows.length >= 5000, `Expected >=5000 scheduled ops returned, got ${qRes.rows.length}`);
       assert.ok(qMs < 2000, `5k schedule query window took ${qMs.toFixed(1)}ms`);
       assert.ok(insertMs < 15000, `5k insert took ${insertMs.toFixed(1)}ms`);
-
-      await client.query('ROLLBACK');
-    } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
-      throw err;
     } finally {
-      client.release();
-      await pool.end();
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+        client.release();
+      }
+      await pool.end().catch(() => {});
+      if (isDatabaseConfigured()) {
+        await getPool().end().catch(() => {});
+      }
+      restoreDatabaseUrlEnv(origDbUrl);
     }
   });
 });

@@ -241,11 +241,9 @@ export async function copyRoutingToOrderLine(
     throw new HttpError(422, 'validation_error', 'Choose a routing template to copy from.');
   }
 
-  const [steps, links, crew] = await Promise.all([
-    client.query(`SELECT * FROM routing_steps WHERE owner_type = $1 AND owner_id = $2 AND is_active = true ORDER BY seq ASC, step_code ASC`, [srcType, srcId]),
-    client.query(`SELECT * FROM routing_links WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`, [srcType, srcId]),
-    client.query(`SELECT * FROM step_crew WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`, [srcType, srcId]),
-  ]);
+  const steps = await client.query(`SELECT * FROM routing_steps WHERE owner_type = $1 AND owner_id = $2 AND is_active = true ORDER BY seq ASC, step_code ASC`, [srcType, srcId]);
+  const links = await client.query(`SELECT * FROM routing_links WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`, [srcType, srcId]);
+  const crew = await client.query(`SELECT * FROM step_crew WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`, [srcType, srcId]);
 
   for (const s of steps.rows) {
     await client.query(
@@ -457,40 +455,38 @@ export async function syncOrderLineArtifacts(
   const routingOwner = await resolveEffectiveRoutingOwner(client, orderLineId, line.item_id, line.order_type);
   const bomOwner = await resolveEffectiveBomOwner(client, orderLineId, line.item_id, line.order_type);
 
-  const [stepsRes, linksRes, crewRes, bomRes] = await Promise.all([
-    routingOwner.stepCount > 0
-      ? client.query(
-          `SELECT rs.*, mg.id AS mg_id,
-                  (SELECT m.department_id FROM machines m WHERE m.machine_group_id = mg.id AND m.is_active = true LIMIT 1) AS dept_id
-             FROM routing_steps rs
-             JOIN machine_groups mg ON mg.id = rs.machine_group_id
-            WHERE rs.owner_type = $1 AND rs.owner_id = $2 AND rs.is_active = true
-            ORDER BY rs.seq ASC, rs.step_code ASC`,
-          [routingOwner.ownerType, routingOwner.ownerId],
-        )
-      : Promise.resolve({ rows: [] as pg.QueryResultRow[] }),
-    routingOwner.stepCount > 0
-      ? client.query(
-          `SELECT * FROM routing_links WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`,
-          [routingOwner.ownerType, routingOwner.ownerId],
-        )
-      : Promise.resolve({ rows: [] as pg.QueryResultRow[] }),
-    routingOwner.stepCount > 0
-      ? client.query(
-          `SELECT * FROM step_crew WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`,
-          [routingOwner.ownerType, routingOwner.ownerId],
-        )
-      : Promise.resolve({ rows: [] as pg.QueryResultRow[] }),
-    bomOwner.lineCount > 0
-      ? client.query(
-          `SELECT b.*, i.uom AS material_uom
-             FROM bom_lines b
-             JOIN items i ON i.id = b.material_item_id
-            WHERE b.owner_type = $1 AND b.owner_id = $2 AND b.is_active = true`,
-          [bomOwner.ownerType, bomOwner.ownerId],
-        )
-      : Promise.resolve({ rows: [] as pg.QueryResultRow[] }),
-  ]);
+  const stepsRes = routingOwner.stepCount > 0
+    ? await client.query(
+        `SELECT rs.*, mg.id AS mg_id,
+                (SELECT m.department_id FROM machines m WHERE m.machine_group_id = mg.id AND m.is_active = true LIMIT 1) AS dept_id
+           FROM routing_steps rs
+           JOIN machine_groups mg ON mg.id = rs.machine_group_id
+          WHERE rs.owner_type = $1 AND rs.owner_id = $2 AND rs.is_active = true
+          ORDER BY rs.seq ASC, rs.step_code ASC`,
+        [routingOwner.ownerType, routingOwner.ownerId],
+      )
+    : { rows: [] as pg.QueryResultRow[] };
+  const linksRes = routingOwner.stepCount > 0
+    ? await client.query(
+        `SELECT * FROM routing_links WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`,
+        [routingOwner.ownerType, routingOwner.ownerId],
+      )
+    : { rows: [] as pg.QueryResultRow[] };
+  const crewRes = routingOwner.stepCount > 0
+    ? await client.query(
+        `SELECT * FROM step_crew WHERE owner_type = $1 AND owner_id = $2 AND is_active = true`,
+        [routingOwner.ownerType, routingOwner.ownerId],
+      )
+    : { rows: [] as pg.QueryResultRow[] };
+  const bomRes = bomOwner.lineCount > 0
+    ? await client.query(
+        `SELECT b.*, i.uom AS material_uom
+           FROM bom_lines b
+           JOIN items i ON i.id = b.material_item_id
+          WHERE b.owner_type = $1 AND b.owner_id = $2 AND b.is_active = true`,
+        [bomOwner.ownerType, bomOwner.ownerId],
+      )
+    : { rows: [] as pg.QueryResultRow[] };
 
   let operationsCreated = 0;
   let materialRequirementsCreated = 0;
@@ -634,18 +630,16 @@ export async function syncOrderLineArtifacts(
 
     // Preload stock balances & open POs for status checks
     const rmIds = [...new Set(bomRes.rows.map((bm) => String(bm.material_item_id)))];
-    const [stockRes, poRes] = await Promise.all([
-      client.query<{ item_id: string; total_on_hand: string }>(
-        `SELECT item_id, COALESCE(SUM(on_hand_qty), 0)::text AS total_on_hand
-           FROM stock_balances WHERE item_id = ANY($1::uuid[]) AND is_active = true GROUP BY item_id`,
-        [rmIds],
-      ),
-      client.query<{ item_id: string; total_open: string }>(
-        `SELECT item_id, COALESCE(SUM(qty), 0)::text AS total_open
-           FROM purchase_receipts_expected WHERE item_id = ANY($1::uuid[]) AND status = 'Open' AND is_active = true GROUP BY item_id`,
-        [rmIds],
-      ),
-    ]);
+    const stockRes = await client.query<{ item_id: string; total_on_hand: string }>(
+      `SELECT item_id, COALESCE(SUM(on_hand_qty), 0)::text AS total_on_hand
+         FROM stock_balances WHERE item_id = ANY($1::uuid[]) AND is_active = true GROUP BY item_id`,
+      [rmIds],
+    );
+    const poRes = await client.query<{ item_id: string; total_open: string }>(
+      `SELECT item_id, COALESCE(SUM(qty), 0)::text AS total_open
+         FROM purchase_receipts_expected WHERE item_id = ANY($1::uuid[]) AND status = 'Open' AND is_active = true GROUP BY item_id`,
+      [rmIds],
+    );
     const stockMap = new Map(stockRes.rows.map((r) => [r.item_id, Number(r.total_on_hand)]));
     const poMap = new Map(poRes.rows.map((r) => [r.item_id, Number(r.total_open)]));
 
@@ -879,10 +873,8 @@ export async function confirmOrderTx(
   }[] = [];
 
   for (const l of linesRes.rows) {
-    const [rOwner, bOwner] = await Promise.all([
-      resolveEffectiveRoutingOwner(client, l.id, l.item_id, order.order_type),
-      resolveEffectiveBomOwner(client, l.id, l.item_id, order.order_type),
-    ]);
+    const rOwner = await resolveEffectiveRoutingOwner(client, l.id, l.item_id, order.order_type);
+    const bOwner = await resolveEffectiveBomOwner(client, l.id, l.item_id, order.order_type);
     const routeMissing = rOwner.stepCount === 0 && !l.route_pending;
     const bomMissing = bOwner.lineCount === 0 && !l.bom_pending;
     lineChecks.push({

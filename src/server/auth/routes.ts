@@ -92,22 +92,22 @@ export async function ensureEnvAdminUser(): Promise<void> {
   });
 }
 
-authRouter.get('/setup-status', async (_req, res, next) => {
+authRouter.get('/setup-status', async (_req, res) => {
+  if (!isDatabaseConfigured()) {
+    res.json({
+      databaseConfigured: false,
+      databaseConnected: false,
+      hasActiveUsers: false,
+      envAdminConfigured: false,
+    });
+    return;
+  }
+  const state = getEnvAdminBootstrapState();
   try {
-    if (!isDatabaseConfigured()) {
-      res.json({
-        databaseConfigured: false,
-        databaseConnected: false,
-        hasActiveUsers: false,
-        envAdminConfigured: false,
-      });
-      return;
-    }
     const countRes = await query<{ cnt: string }>(
       `SELECT COUNT(*)::text AS cnt FROM users WHERE is_active = true`,
     );
     const hasActiveUsers = Number(countRes.rows[0]?.cnt || '0') > 0;
-    const state = getEnvAdminBootstrapState();
     res.json({
       databaseConfigured: true,
       databaseConnected: true,
@@ -115,8 +115,14 @@ authRouter.get('/setup-status', async (_req, res, next) => {
       envAdminConfigured: state.valid,
       envAdminError: !hasActiveUsers && state.error ? state.error : undefined,
     });
-  } catch (err) {
-    next(err);
+  } catch {
+    res.json({
+      databaseConfigured: true,
+      databaseConnected: false,
+      hasActiveUsers: false,
+      envAdminConfigured: state.valid,
+      error: 'Could not connect to PostgreSQL using DATABASE_URL.',
+    });
   }
 });
 
