@@ -1,5 +1,6 @@
 import pg from 'pg';
-import { assertSeparateTestDatabase } from '../../src/server/db/pool.js';
+import { assertSeparateTestDatabase, getPool, isDatabaseConfigured } from '../../src/server/db/pool.js';
+import { runMigrations } from '../../src/server/db/migrate.js';
 
 const NON_SYSTEM_TABLES = [
   'audit_logs',
@@ -63,6 +64,9 @@ const NON_SYSTEM_TABLES = [
   'divisions',
 ] as const;
 
+let activeSessionOriginalDbUrl: string | undefined;
+let activeSessionDepth = 0;
+
 export function restoreDatabaseUrlEnv(originalDatabaseUrl: string | undefined): void {
   if (originalDatabaseUrl === undefined) {
     delete process.env.DATABASE_URL;
@@ -75,11 +79,16 @@ export function restoreDatabaseUrlEnv(originalDatabaseUrl: string | undefined): 
  * Cleans all non-system tables in TEST_DATABASE_URL so DB tests leave no rows behind
  * even when an assertion fails midway. Always guarded by assertSeparateTestDatabase().
  * Preserves schema_migrations, settings defaults, and the single Live scenario row.
+ *
+ * When called inside setupTestDatabase() / withTestDatabase(), automatically uses the
+ * session's saved original DATABASE_URL even if called with no arguments.
  */
 export async function cleanTestDatabase(originalDatabaseUrl?: string | undefined): Promise<void> {
   const prevUrl = process.env.DATABASE_URL;
   if (arguments.length > 0) {
     restoreDatabaseUrlEnv(originalDatabaseUrl);
+  } else if (activeSessionDepth > 0) {
+    restoreDatabaseUrlEnv(activeSessionOriginalDbUrl);
   }
   try {
     assertSeparateTestDatabase();
@@ -101,4 +110,118 @@ export async function cleanTestDatabase(originalDatabaseUrl?: string | undefined
   } finally {
     restoreDatabaseUrlEnv(prevUrl);
   }
+}
+
+export interface TestDbSession {
+  testDbUrl: string;
+  originalDatabaseUrl: string | undefined;
+  clean: () => Promise<void>;
+  end: (opts?: { clean?: boolean }) => Promise<void>;
+}
+
+/**
+ * Shared DB test setup helper for all database test files:
+ * 1. Guards that TEST_DATABASE_URL is configured and separate from DATABASE_URL.
+ * 2. Saves original DATABASE_URL and points process.env.DATABASE_URL at TEST_DATABASE_URL.
+ * 3. Runs idempotent migrations (and optionally cleans non-system tables before the test).
+ * 4. Guarantees app pool teardown, table cleanup, and DATABASE_URL restoration via session.end().
+ */
+export async function setupTestDatabase(options?: { cleanBefore?: boolean }): Promise<TestDbSession> {
+  const originalDatabaseUrl = activeSessionDepth > 0 ? activeSessionOriginalDbUrl : process.env.DATABASE_URL;
+  if (activeSessionDepth === 0) {
+    assertSeparateTestDatabase();
+    activeSessionOriginalDbUrl = originalDatabaseUrl;
+  }
+  const testDbUrl = (process.env.TEST_DATABASE_URL || '').trim();
+  if (!testDbUrl) {
+    throw new Error('TEST_DATABASE_URL is not configured.');
+  }
+  activeSessionDepth += 1;
+  let ended = false;
+
+  const clean = async () => {
+    await cleanTestDatabase(originalDatabaseUrl);
+  };
+
+  process.env.DATABASE_URL = testDbUrl;
+  try {
+    await runMigrations();
+    if (options?.cleanBefore) {
+      await clean();
+    }
+  } catch (err) {
+    activeSessionDepth = Math.max(0, activeSessionDepth - 1);
+    if (activeSessionDepth === 0) {
+      activeSessionOriginalDbUrl = undefined;
+    }
+    if (isDatabaseConfigured()) {
+      await getPool().end().catch(() => {});
+    }
+    restoreDatabaseUrlEnv(originalDatabaseUrl);
+    throw err;
+  }
+
+  return {
+    testDbUrl,
+    originalDatabaseUrl,
+    clean,
+    async end(endOpts?: { clean?: boolean }) {
+      if (ended) return;
+      ended = true;
+      try {
+        if (isDatabaseConfigured()) {
+          await getPool().end().catch(() => {});
+        }
+        if (endOpts?.clean !== false) {
+          await clean();
+        }
+      } finally {
+        activeSessionDepth = Math.max(0, activeSessionDepth - 1);
+        if (activeSessionDepth === 0) {
+          activeSessionOriginalDbUrl = undefined;
+          restoreDatabaseUrlEnv(originalDatabaseUrl);
+        }
+      }
+    },
+  };
+}
+
+/**
+ * Runs a test body against TEST_DATABASE_URL with guaranteed cleanup and DATABASE_URL restoration
+ * even when assertions throw.
+ */
+export async function withTestDatabase<T>(
+  fn: (session: TestDbSession) => Promise<T>,
+  options?: { cleanBefore?: boolean; cleanAfter?: boolean },
+): Promise<T> {
+  const session = await setupTestDatabase({ cleanBefore: options?.cleanBefore });
+  try {
+    return await fn(session);
+  } finally {
+    await session.end({ clean: options?.cleanAfter !== false });
+  }
+}
+
+/**
+ * Runs a DB test body inside a rolled-back PostgreSQL transaction using the shared test DB session.
+ */
+export async function withTestDbTransaction<T>(
+  fn: (client: pg.PoolClient, session: TestDbSession) => Promise<T>,
+  options?: { cleanBefore?: boolean; cleanAfter?: boolean },
+): Promise<T> {
+  return withTestDatabase(async (session) => {
+    const pool = new pg.Pool({ connectionString: session.testDbUrl });
+    let client: pg.PoolClient | null = null;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+      return await fn(client, session);
+    } finally {
+      if (client) {
+        await client.query('ROLLBACK').catch(() => {});
+        client.release();
+      }
+      await pool.end().catch(() => {});
+    }
+  }, options);
 }

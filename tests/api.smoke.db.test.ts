@@ -2,13 +2,13 @@ import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { assertSeparateTestDatabase, isDatabaseConfigured, query, getPool } from '../src/server/db/pool.js';
-import { runMigrations } from '../src/server/db/migrate.js';
+import ExcelJS from 'exceljs';
+import { query } from '../src/server/db/pool.js';
 import { createApiApp } from '../src/server/app.js';
 import { hashPassword, hashToken } from '../src/server/auth/password.js';
 import { SESSION_COOKIE_NAME, CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '../src/server/auth/cookies.js';
 import { recoverStuckJobs, startPlanningJobWorker } from '../src/server/planning/queue.js';
-import { cleanTestDatabase, restoreDatabaseUrlEnv } from './helpers/cleanTestDb.js';
+import { setupTestDatabase, type TestDbSession } from './helpers/cleanTestDb.js';
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
 const requireDbTests = process.env.REQUIRE_DB_TESTS === '1';
@@ -55,9 +55,8 @@ function nextWeekdayIso(daysAhead = 2): string {
   return d.toISOString().slice(0, 10);
 }
 
-describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DATABASE_URL)', { skip: !testDbUrl ? 'TEST_DATABASE_URL is not configured in Secrets.' : false }, () => {
-  const origDbUrl = process.env.DATABASE_URL;
-  let dbVerified = false;
+describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DATABASE_URL)', { skip: !testDbUrl ? 'TEST_DATABASE_URL is not configured in Secrets.' : false }, () => {
+  let dbSession: TestDbSession | null = null;
   let stopWorker: (() => Promise<void>) | null = null;
   let server: http.Server | null = null;
   let baseUrl = '';
@@ -130,22 +129,16 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
         await new Promise<void>((resolve) => server!.close(() => resolve()));
         server = null;
       }
-      if (testDbUrl && isDatabaseConfigured()) {
-        await getPool().end().catch(() => {});
-      }
-      if (dbVerified) {
-        await cleanTestDatabase(origDbUrl);
-      }
     } finally {
-      restoreDatabaseUrlEnv(origDbUrl);
+      if (dbSession) {
+        await dbSession.end();
+        dbSession = null;
+      }
     }
   });
 
-  it('exercises every Stages 1–4 route with zero 500/SQL errors, Auto-plan queue, drag-drop moves, and all schedule views', async () => {
-    assertSeparateTestDatabase();
-    dbVerified = true;
-    process.env.DATABASE_URL = testDbUrl;
-    await runMigrations();
+  it('exercises every Stages 1–5 route with zero 500/SQL errors, Auto-plan queue, drag-drop moves, and all schedule views', async () => {
+    dbSession = await setupTestDatabase({ cleanBefore: true });
     stopWorker = startPlanningJobWorker(250);
 
     const app = createApiApp();
@@ -191,6 +184,8 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const skillId = (await query<{ id: string }>(`INSERT INTO skills (code, name) VALUES ($1, $2) RETURNING id`, [`SMK-SK-${tag}`, `Turning Skill ${tag}`])).rows[0].id;
     const empId = (await query<{ id: string }>(`INSERT INTO employees (code, name, division_id, department_id, calendar_id, status) VALUES ($1, $2, $3, $4, $5, 'Active') RETURNING id`, [`SMK-E-${tag}`, `Smoke Emp ${tag}`, divId, deptId, calId])).rows[0].id;
     await query(`INSERT INTO employee_skills (employee_id, skill_id, level) VALUES ($1, $2, 2)`, [empId, skillId]);
+    const empId2 = (await query<{ id: string }>(`INSERT INTO employees (code, name, division_id, department_id, calendar_id, status) VALUES ($1, $2, $3, $4, $5, 'Active') RETURNING id`, [`SMK-E2-${tag}`, `Smoke Emp 2 ${tag}`, divId, deptId, calId])).rows[0].id;
+    await query(`INSERT INTO employee_skills (employee_id, skill_id, level) VALUES ($1, $2, 2)`, [empId2, skillId]);
 
     const custId = (await query<{ id: string }>(`INSERT INTO customers (code, name, priority_class) VALUES ($1, $2, 'A') RETURNING id`, [`SMKCU${tag.slice(0, 6)}`, `Smoke Cust ${tag}`])).rows[0].id;
     const fgId = (await query<{ id: string }>(`INSERT INTO items (code, name, item_type, division_id, uom) VALUES ($1, $2, 'FG', $3, 'nos') RETURNING id`, [`SMK-FG-${tag}`, `Smoke FG ${tag}`, divId])).rows[0].id;
@@ -355,7 +350,19 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const apApply = await checkRoute(adminB, 'POST', `/api/jobs/${apJobId}/apply`, { scenario_id: liveScenId });
     assert.equal(apApply.status, 200);
 
-    // 6. Drag-and-drop move: valid + invalid (R5, R2, R18, R3)
+    // 6. Drag-and-drop move: valid (respecting FS link op1 -> op2) + invalid (R5, R2, R18, R3, R1a successor)
+    // Auto-plan placed op1 (Turn, 120m) before op2 (Finish Turn, 90m) on the same day.
+    // First move op2 (no successor) to a later slot on mA2 so op1 has room to move without breaking FS link.
+    const validSuccStart = `${workDay}T12:00:00+05:30`;
+    const mvSuccValid = await checkRoute(adminC, 'PATCH', `/api/operations/${op2Id}/schedule`, {
+      scenario_id: liveScenId,
+      machine_id: mA2Id,
+      planned_start: validSuccStart,
+      override_frozen_reason: 'Smoke valid successor move approval',
+    });
+    assert.equal(mvSuccValid.status, 200, `Expected valid successor move 200, got ${mvSuccValid.status}: ${mvSuccValid.text}`);
+
+    // Now move op1 (120m: 09:00–11:00) before op2 (12:00–13:30) — FS link holds!
     const validStart = `${workDay}T09:00:00+05:30`;
     const mvValid = await checkRoute(adminC, 'PATCH', `/api/operations/${op1Id}/schedule`, {
       scenario_id: liveScenId,
@@ -364,6 +371,17 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       override_frozen_reason: 'Smoke valid move approval',
     });
     assert.equal(mvValid.status, 200, `Expected valid move 200, got ${mvValid.status}: ${mvValid.text}`);
+
+    // Explicit R1a successor refusal: moving op1 to 10:30–12:30 would finish after op2 starts at 12:00.
+    const mvR1aSucc = await checkRoute(adminC, 'PATCH', `/api/operations/${op1Id}/schedule`, {
+      scenario_id: liveScenId,
+      machine_id: mA1Id,
+      planned_start: `${workDay}T10:30:00+05:30`,
+      override_frozen_reason: 'Smoke R1a successor refusal check',
+    });
+    assert.equal(mvR1aSucc.status, 409, `Moving predecessor past successor start must fail with 409 R1a, got ${mvR1aSucc.status}: ${mvR1aSucc.text}`);
+    assert.equal((mvR1aSucc.json.error as { code?: string })?.code, 'R1a', `Expected R1a code, got ${mvR1aSucc.text}`);
+    assert.match(String((mvR1aSucc.json.error as { message?: string })?.message || ''), /Finish Turn/);
 
     const mvR5 = await checkRoute(adminC, 'PATCH', `/api/operations/${op1Id}/schedule`, {
       scenario_id: liveScenId,
@@ -493,6 +511,38 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const iqRes = await checkRoute(adminC, 'GET', '/api/materials/issue-queue');
     assert.equal(iqRes.status, 200);
     await checkRoute(adminC, 'GET', '/api/materials/import/template.xlsx');
+    // Exercise stock import check & commit with a real Excel workbook
+    const impWb = new ExcelJS.Workbook();
+    const impStock = impWb.addWorksheet('Stock');
+    impStock.addRow(['item_code', 'store', 'on_hand_qty', 'avg_cost']);
+    impStock.addRow([`SMK-RM-${tag}`, 'Main', 75, 110]);
+    const impRcpt = impWb.addWorksheet('Receipts');
+    impRcpt.addRow(['item_code', 'po_no', 'supplier', 'qty', 'expected_date']);
+    impRcpt.addRow([`SMK-RM-${tag}`, `PO-IMP-${tag}`, 'Smoke Imp', 15, dueStr]);
+    const impBuf = Buffer.from(await impWb.xlsx.writeBuffer());
+    const uploadStock = async (endpoint: string) => {
+      const fd = new FormData();
+      fd.append('file', new Blob([impBuf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), 'stock.xlsx');
+      const r = await fetch(`${baseUrl}${endpoint}`, {
+        method: 'POST',
+        headers: { cookie: adminC.cookie, [CSRF_HEADER_NAME]: adminC.csrf },
+        body: fd,
+      });
+      calls += 1;
+      const text = await r.text();
+      let json: Record<string, unknown> = {};
+      try { json = JSON.parse(text) as Record<string, unknown>; } catch { json = {}; }
+      return { status: r.status, json, text };
+    };
+    const impCheck = await uploadStock('/api/materials/import/check');
+    assert.equal(impCheck.status, 200, `import/check failed: ${impCheck.text}`);
+    assert.equal((impCheck.json.stock_rows as unknown[])?.length, 1);
+    assert.equal((impCheck.json.errors as unknown[])?.length, 0);
+    const impCommit = await uploadStock('/api/materials/import/commit');
+    assert.equal(impCommit.status, 200, `import/commit failed: ${impCommit.text}`);
+    assert.equal(impCommit.json.stock_imported, 1);
+    assert.equal(impCommit.json.receipts_imported, 1);
+
     await checkRoute(adminC, 'POST', '/api/materials/adjustments', {
       item_id: rmId,
       store: 'Main',
@@ -509,16 +559,16 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     });
     assert.equal(prCreate.status, 201);
     const prId = String((prCreate.json.item as { id?: string })?.id || prCreate.json.id || '');
+    assert.ok(prId, 'POST /api/materials/purchase-requests must return id');
     await checkRoute(adminC, 'GET', '/api/materials/purchase-requests');
     await checkRoute(adminC, 'POST', '/api/materials/purchase-requests/bulk-shortages', {});
-    if (prId) {
-      await checkRoute(adminC, 'POST', `/api/materials/purchase-requests/${prId}/mark-ordered`, {
-        po_no: `PO-SMK-${tag}`,
-        supplier: 'Smoke Supplier',
-        ordered_qty: 10,
-        expected_date: dueStr,
-      });
-    }
+    const prOrd = await checkRoute(adminC, 'POST', `/api/materials/purchase-requests/${prId}/mark-ordered`, {
+      po_no: `PO-SMK-${tag}`,
+      supplier: 'Smoke Supplier',
+      ordered_qty: 10,
+      expected_date: dueStr,
+    });
+    assert.equal(prOrd.status, 200, `mark-ordered failed: ${prOrd.text}`);
     const prCancel = await checkRoute(adminC, 'POST', '/api/materials/purchase-requests', {
       item_id: rmId,
       qty: 5,
@@ -526,9 +576,10 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       reason: 'Smoke cancel PR',
     });
     const prCancelId = String((prCancel.json.item as { id?: string })?.id || prCancel.json.id || '');
-    if (prCancelId) {
-      await checkRoute(adminC, 'POST', `/api/materials/purchase-requests/${prCancelId}/cancel`, {});
-    }
+    assert.ok(prCancelId, 'Second PR create must return id');
+    const prCanRes = await checkRoute(adminC, 'POST', `/api/materials/purchase-requests/${prCancelId}/cancel`, {});
+    assert.equal(prCanRes.status, 200, `PR cancel failed: ${prCanRes.text}`);
+
     // Ensure a material_requirement exists so issue/return smoke tests always run
     let matReqRow = (await query<{ id: string }>(
       `SELECT id FROM material_requirements WHERE batch_id = $1 AND is_active = true LIMIT 1`,
@@ -567,6 +618,24 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     // 8b. People
     await checkRoute(adminC, 'GET', '/api/people/mode');
     await checkRoute(adminC, 'GET', '/api/people/roster');
+    // Exercise roster/reassign (R7) on op2 (scheduled at workDay 12:00–13:30)
+    const op2Assign = await checkRoute(adminC, 'POST', `/api/operations/${op2Id}/assignments`, {
+      scenario_id: liveScenId,
+      employee_id: empId,
+      skill_id: skillId,
+      role: 'Operator',
+    });
+    assert.equal(op2Assign.status, 201, `op2 assign failed: ${op2Assign.text}`);
+    const op2AssignId = String((op2Assign.json.item as { id?: string })?.id || '');
+    assert.ok(op2AssignId, 'op2 assignment id must exist');
+    const reassignRes = await checkRoute(adminC, 'POST', '/api/people/roster/reassign', {
+      assignment_id: op2AssignId,
+      to_employee_id: empId2,
+    });
+    assert.equal(reassignRes.status, 200, `roster/reassign failed: ${reassignRes.text}`);
+    assert.equal(reassignRes.json.employee_id, empId2);
+    await checkRoute(adminC, 'DELETE', `/api/operations/${op2Id}/assignments/${op2AssignId}`);
+
     await checkRoute(adminC, 'GET', '/api/people/skills-matrix');
     await checkRoute(adminC, 'PUT', '/api/people/skills-matrix', { employee_id: empId, skill_id: skillId, level: 2 });
     await checkRoute(adminC, 'GET', '/api/people/skills-matrix/export.csv');
@@ -585,10 +654,12 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       reduce_by: 1,
       reason: 'Smoke training',
     });
+    assert.equal(adjCreate.status, 201);
     const adjId = String(adjCreate.json.id || '');
-    if (adjId) {
-      await checkRoute(adminC, 'DELETE', `/api/people/pools/adjustments/${adjId}`);
-    }
+    assert.ok(adjId, 'pool adjustment create must return id');
+    const adjDel = await checkRoute(adminC, 'DELETE', `/api/people/pools/adjustments/${adjId}`);
+    assert.equal(adjDel.status, 200);
+
     const lvCreate = await checkRoute(adminC, 'POST', '/api/people/leaves', {
       employee_id: empId,
       from_date: workDay,
@@ -596,26 +667,31 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       leave_type: 'Planned leave',
       note: 'Smoke leave',
     });
+    assert.equal(lvCreate.status, 201);
     const lvId = String(lvCreate.json.id || '');
+    assert.ok(lvId, 'leave create must return id');
     await checkRoute(adminC, 'GET', '/api/people/leaves');
-    if (lvId) {
-      await checkRoute(adminC, 'PATCH', `/api/people/leaves/${lvId}`, { note: 'Smoke leave updated' });
-      await checkRoute(adminC, 'POST', `/api/people/leaves/${lvId}/find-replacements`, {});
-      await checkRoute(adminC, 'POST', `/api/people/leaves/${lvId}/apply-replacements`, { replacements: [] });
-      await checkRoute(adminC, 'DELETE', `/api/people/leaves/${lvId}`);
-    }
+    const lvPatch = await checkRoute(adminC, 'PATCH', `/api/people/leaves/${lvId}`, { note: 'Smoke leave updated' });
+    assert.equal(lvPatch.status, 200);
+    const lvFind = await checkRoute(adminC, 'POST', `/api/people/leaves/${lvId}/find-replacements`, {});
+    assert.equal(lvFind.status, 200);
+    const lvApply = await checkRoute(adminC, 'POST', `/api/people/leaves/${lvId}/apply-replacements`, { replacements: [] });
+    assert.equal(lvApply.status, 200);
+    const lvDel = await checkRoute(adminC, 'DELETE', `/api/people/leaves/${lvId}`);
+    assert.equal(lvDel.status, 200);
 
     // 8c. Constraint, Buffers, Rope & Campaigns
     const conOv = await checkRoute(adminC, 'GET', '/api/constraint/overview');
     assert.equal(conOv.status, 200);
     await checkRoute(adminC, 'POST', '/api/constraint/recheck', {});
-    await checkRoute(adminC, 'POST', '/api/constraint/pin', { resource_key: `group:SMK-GA-${tag}` });
-    await checkRoute(adminC, 'POST', '/api/constraint/unpin', {});
+    const conPin = await checkRoute(adminC, 'POST', '/api/constraint/pin', { resource_key: `group:SMK-GA-${tag}` });
+    assert.equal(conPin.status, 200);
+    const conUnpin = await checkRoute(adminC, 'POST', '/api/constraint/unpin', {});
+    assert.equal(conUnpin.status, 200);
     const conReplan = await checkRoute(adminC, 'POST', '/api/constraint/replan', {});
     const conJobId = String(conReplan.json.id || conReplan.json.job_id || '');
-    if (conJobId) {
-      await checkRoute(adminC, 'POST', `/api/jobs/${conJobId}/cancel`, {});
-    }
+    assert.ok(conJobId, 'constraint/replan must return job id');
+    await checkRoute(adminC, 'POST', `/api/jobs/${conJobId}/cancel`, {});
     const extraRes = await checkRoute(adminC, 'POST', '/api/constraint/extra-time', {
       machine_group_id: mgAId,
       exception_date: dueStr,
@@ -626,44 +702,37 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     assert.equal(extraRes.status, 201);
     assert.equal(extraRes.json.toast, 'Extra time added: 2 hours. Re-plan to use it.');
     await checkRoute(adminC, 'GET', '/api/constraint/drum/export.csv');
+    // Explicitly release a Planned batch via POST /api/constraint/batches/:batchId/release
+    const relBatchRow = (await query<{ id: string }>(
+      `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status, created_by, updated_by)
+       VALUES ($1, 99, $2, 10, $3::date, 'Planned', $4, $4) RETURNING id`,
+      [jobIdDb, `SMK-REL-${tag}`, dueStr, adminC.userId],
+    )).rows[0];
+    const relRes = await checkRoute(adminC, 'POST', `/api/constraint/batches/${relBatchRow.id}/release`, {});
+    assert.equal(relRes.status, 200, `batch release failed: ${relRes.text}`);
+    assert.equal(relRes.json.status, 'Released');
     await checkRoute(adminC, 'POST', '/api/constraint/batches/release-due', {});
     await checkRoute(adminC, 'GET', '/api/campaigns');
-    await checkRoute(adminC, 'PUT', '/api/campaigns/settings', { campaign_window_days: 3, w_setup: 10, machine_group_id: mgAId, setup_by_family: true });
+    const campRes = await checkRoute(adminC, 'PUT', '/api/campaigns/settings', { campaign_window_days: 3, w_setup: 10, machine_group_id: mgAId, setup_by_family: true });
+    assert.equal(campRes.status, 200);
 
-    // 8d. Alerts drawer API
+    // 8d. Alerts drawer API (seed active downtime so A05 alert is guaranteed)
+    await query(
+      `INSERT INTO machine_downtime (machine_id, start_at, end_at, reason, note)
+       VALUES ($1, now() - interval '15 minutes', now() + interval '1 hour', 'Planned maintenance', 'Smoke alert check')`,
+      [mA1Id],
+    );
     await checkRoute(adminC, 'POST', '/api/alerts/evaluate', {});
     const alList = await checkRoute(adminC, 'GET', '/api/alerts?tab=open');
     assert.equal(alList.status, 200);
     const firstAlertId = String(((alList.json.items as Array<{ id?: string }>) || [])[0]?.id || '');
-    if (firstAlertId) {
-      await checkRoute(adminC, 'POST', `/api/alerts/${firstAlertId}/snooze`, {});
-      await checkRoute(adminC, 'POST', `/api/alerts/${firstAlertId}/acknowledge`, {});
-    }
-    await checkRoute(adminC, 'POST', '/api/alerts/acknowledge-all', {});
-
-    // 8e. Successor link violation check in drag-and-drop smoke test (R1a)
-    const linkRow = (await query<{ predecessor_operation_id: string; successor_operation_id: string }>(
-      `SELECT predecessor_operation_id, successor_operation_id FROM operation_links WHERE batch_id = $1 AND link_type = 'FS' AND is_active = true LIMIT 1`,
-      [batchId],
-    )).rows[0];
-    if (linkRow) {
-      const succSched = await checkRoute(adminC, 'PATCH', `/api/operations/${linkRow.successor_operation_id}/schedule`, {
-        scenario_id: liveScenId,
-        machine_id: mA2Id,
-        planned_start: `${workDay}T11:00:00+05:30`,
-        override_frozen_reason: 'Smoke setup for successor check',
-      });
-      if (succSched.status === 200) {
-        const predMove = await checkRoute(adminC, 'PATCH', `/api/operations/${linkRow.predecessor_operation_id}/schedule`, {
-          scenario_id: liveScenId,
-          machine_id: mA1Id,
-          planned_start: `${workDay}T10:30:00+05:30`,
-          override_frozen_reason: 'Smoke successor violation check',
-        });
-        assert.equal(predMove.status, 409, 'Moving predecessor past successor start must fail with 409 R1a');
-        assert.equal((predMove.json.error as { code?: string })?.code, 'R1a', `Expected R1a code, got ${predMove.text}`);
-      }
-    }
+    assert.ok(firstAlertId, 'Expected at least one open alert after evaluate');
+    const snzRes = await checkRoute(adminC, 'POST', `/api/alerts/${firstAlertId}/snooze`, {});
+    assert.equal(snzRes.status, 200);
+    const ackRes = await checkRoute(adminC, 'POST', `/api/alerts/${firstAlertId}/acknowledge`, {});
+    assert.equal(ackRes.status, 200);
+    const ackAllRes = await checkRoute(adminC, 'POST', '/api/alerts/acknowledge-all', {});
+    assert.equal(ackAllRes.status, 200);
 
 
     // Stuck-job recovery: stale 'running' job is marked 'failed', fresh 'running' job is untouched

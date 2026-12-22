@@ -1,9 +1,9 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { assertSeparateTestDatabase, getPool, isDatabaseConfigured, query } from '../src/server/db/pool.js';
+import { query } from '../src/server/db/pool.js';
 import { runMigrations } from '../src/server/db/migrate.js';
 import { hashPassword, verifyPassword } from '../src/server/auth/password.js';
-import { cleanTestDatabase, restoreDatabaseUrlEnv } from './helpers/cleanTestDb.js';
+import { setupTestDatabase, type TestDbSession } from './helpers/cleanTestDb.js';
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
 const requireDbTests = process.env.REQUIRE_DB_TESTS === '1';
@@ -13,27 +13,17 @@ if (requireDbTests && !testDbUrl) {
 }
 
 describe('Stage 1 — Database Integration Tests (requires TEST_DATABASE_URL)', { skip: !testDbUrl ? 'TEST_DATABASE_URL is not configured in Secrets.' : false }, () => {
-  const origDbUrl = process.env.DATABASE_URL;
-  let dbVerified = false;
+  let dbSession: TestDbSession | null = null;
 
   after(async () => {
-    try {
-      if (testDbUrl && isDatabaseConfigured()) {
-        await getPool().end().catch(() => {});
-      }
-      if (dbVerified) {
-        await cleanTestDatabase(origDbUrl);
-      }
-    } finally {
-      restoreDatabaseUrlEnv(origDbUrl);
+    if (dbSession) {
+      await dbSession.end();
+      dbSession = null;
     }
   });
 
   it('refuses to run against DATABASE_URL and runs idempotent migrations', async () => {
-    assertSeparateTestDatabase();
-    dbVerified = true;
-    process.env.DATABASE_URL = testDbUrl;
-    await runMigrations();
+    dbSession = await setupTestDatabase();
     await runMigrations();
     const res = await query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM schema_migrations`);
     assert.ok(Number(res.rows[0].cnt) >= 1);

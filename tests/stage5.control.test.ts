@@ -717,6 +717,24 @@ describe('Stage 5 — Pure R8, R7, Campaigns, Constraint, Buffers & Alerts', () 
     assert.equal(ALERT_MESSAGES.A19('Cut', 'Bend'), 'The constraint moved from Cut to Bend.');
     assert.equal(ALERT_MESSAGES.A23('SO-26-0002', 2, 'BOM', 5), 'Order SO-26-0002 line 2 has been waiting for its BOM for 5 days.');
   });
+
+  it('shared test DB helper rejects identical URLs and preserves original DATABASE_URL', async () => {
+    const { setupTestDatabase, cleanTestDatabase, restoreDatabaseUrlEnv } = await import('./helpers/cleanTestDb.js');
+    const origDb = process.env.DATABASE_URL;
+    const origTest = process.env.TEST_DATABASE_URL;
+    try {
+      process.env.DATABASE_URL = 'postgresql://u:p@localhost:5432/same_db';
+      process.env.TEST_DATABASE_URL = 'postgresql://u:p@localhost:5432/same_db';
+      await assert.rejects(() => setupTestDatabase(), /must be different/i);
+      assert.equal(process.env.DATABASE_URL, 'postgresql://u:p@localhost:5432/same_db');
+      await assert.rejects(() => cleanTestDatabase(), /must be different/i);
+      assert.equal(process.env.DATABASE_URL, 'postgresql://u:p@localhost:5432/same_db');
+    } finally {
+      restoreDatabaseUrlEnv(origDb);
+      if (origTest === undefined) delete process.env.TEST_DATABASE_URL;
+      else process.env.TEST_DATABASE_URL = origTest;
+    }
+  });
 });
 
 // Conditional DB integration tests (mandatory in CI via REQUIRE_DB_TESTS=1)
@@ -728,187 +746,178 @@ describe('Stage 5 — DB Integration (successor R1a–R1f, materials, people, co
     if (!hasTestDb) {
       assert.fail('TEST_DATABASE_URL is required when REQUIRE_DB_TESTS=1');
     }
-    const { assertSeparateTestDatabase } = await import('../src/server/db/pool.js');
-    const { runMigrations } = await import('../src/server/db/migrate.js');
-    const { cleanTestDatabase, restoreDatabaseUrlEnv } = await import('./helpers/cleanTestDb.js');
+    const { withTestDbTransaction } = await import('./helpers/cleanTestDb.js');
     const { validateAndMoveOperationTx } = await import('../src/server/planning/service.js');
     const { generatePurchaseRequestNoTx, releaseBatchTx, runAlertEvaluator } = await import('../src/server/stage5/service.js');
-    const { Pool } = await import('pg');
 
-    assertSeparateTestDatabase();
-    const origDbUrl = process.env.DATABASE_URL;
-    process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
-    const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
-    try {
-      await runMigrations();
-      await cleanTestDatabase();
+    await withTestDbTransaction(async (client) => {
+      // Confirm Stage 5 tables exist
+      const tblRes = await client.query<{ tablename: string }>(
+        `SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('purchase_requests','purchase_request_counters','alert_snoozes')`,
+      );
+      assert.equal(tblRes.rows.length, 3);
 
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-
-        // Confirm Stage 5 tables exist
-        const tblRes = await client.query<{ tablename: string }>(
-          `SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('purchase_requests','purchase_request_counters','alert_snoozes')`,
-        );
-        assert.equal(tblRes.rows.length, 3);
-
-        // Minimal valid fixtures checked against 001–005 migrations
-        const scenId = (await client.query<{ id: string }>(`SELECT id FROM scenarios WHERE is_live = true LIMIT 1`)).rows[0].id;
-        const userId = (await client.query<{ id: string }>(
-          `INSERT INTO users (name, email, role, status) VALUES ('S5 Admin', 's5-admin@example.com', 'Admin', 'Active') RETURNING id`,
-        )).rows[0].id;
-        const divId = (await client.query<{ id: string }>(
-          `INSERT INTO divisions (code, name) VALUES ('S5-D', 'S5 Division') RETURNING id`,
-        )).rows[0].id;
-        const deptId = (await client.query<{ id: string }>(
-          `INSERT INTO departments (code, name, division_id) VALUES ('S5-DP', 'S5 Dept', $1) RETURNING id`,
-          [divId],
-        )).rows[0].id;
-        const calId = (await client.query<{ id: string }>(
-          `INSERT INTO shift_calendars (code, name) VALUES ('S5-CAL', 'S5 Cal') RETURNING id`,
-        )).rows[0].id;
-        for (let wd = 0; wd <= 6; wd++) {
-          await client.query(
-            `INSERT INTO shifts (calendar_id, shift_code, weekday, start_time, end_time) VALUES ($1, 'A', $2, '08:00', '18:00')`,
-            [calId, wd],
-          );
-        }
-        const mgId = (await client.query<{ id: string }>(
-          `INSERT INTO machine_groups (code, name, division_id) VALUES ('S5-MG', 'S5 Group', $1) RETURNING id`,
-          [divId],
-        )).rows[0].id;
-        const m1Id = (await client.query<{ id: string }>(
-          `INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, status) VALUES ('S5-M1', 'Machine 1', $1, $2, $3, 'Available') RETURNING id`,
-          [mgId, deptId, calId],
-        )).rows[0].id;
-        const m2Id = (await client.query<{ id: string }>(
-          `INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, status) VALUES ('S5-M2', 'Machine 2', $1, $2, $3, 'Available') RETURNING id`,
-          [mgId, deptId, calId],
-        )).rows[0].id;
-        const custId = (await client.query<{ id: string }>(
-          `INSERT INTO customers (code, name, priority_class) VALUES ('S5-C', 'S5 Cust', 'A') RETURNING id`,
-        )).rows[0].id;
-        const fgId = (await client.query<{ id: string }>(
-          `INSERT INTO items (code, name, item_type, uom, division_id) VALUES ('S5-FG', 'S5 FG', 'FG', 'nos', $1) RETURNING id`,
-          [divId],
-        )).rows[0].id;
-        const rmId = (await client.query<{ id: string }>(
-          `INSERT INTO items (code, name, item_type, uom, std_cost_paise) VALUES ('S5-RM', 'S5 RM', 'RM', 'kg', 10000) RETURNING id`,
-        )).rows[0].id;
-        const ordId = (await client.query<{ id: string }>(
-          `INSERT INTO orders (order_no, customer_id, division_id, order_type, status, order_date)
-           VALUES ('S5-SO-1', $1, $2, 'Regular', 'Confirmed', '2026-12-20') RETURNING id`,
-          [custId, divId],
-        )).rows[0].id;
-        const olId = (await client.query<{ id: string }>(
-          `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date)
-           VALUES ($1, 1, $2, 100, 'nos', '2027-01-31') RETURNING id`,
-          [ordId, fgId],
-        )).rows[0].id;
-        const jobId = (await client.query<{ id: string }>(
-          `INSERT INTO jobs (job_no, order_line_id, qty, due_date, status) VALUES ('S5-J1', $1, 100, '2027-01-31', 'Planned') RETURNING id`,
-          [olId],
-        )).rows[0].id;
-        const batchId = (await client.query<{ id: string }>(
-          `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status)
-           VALUES ($1, 1, 'S5-B1', 100, '2027-01-31', 'Planned') RETURNING id`,
-          [jobId],
-        )).rows[0].id;
-
-        const op1Id = (await client.query<{ id: string }>(
-          `INSERT INTO operations (batch_id, step_code, routing_seq, name, machine_group_id, planned_minutes, input_qty, output_qty, status)
-           VALUES ($1, 'S10', 10, 'Cut', $2, 120, 100, 100, 'Scheduled') RETURNING id`,
-          [batchId, mgId],
-        )).rows[0].id;
-        const op2Id = (await client.query<{ id: string }>(
-          `INSERT INTO operations (batch_id, step_code, routing_seq, name, machine_group_id, planned_minutes, input_qty, output_qty, status)
-           VALUES ($1, 'S20', 20, 'Bend', $2, 120, 100, 100, 'Scheduled') RETURNING id`,
-          [batchId, mgId],
-        )).rows[0].id;
-
-        const baseDay = new Date(Date.now() + 3 * 86_400_000);
-        baseDay.setUTCHours(2, 30, 0, 0); // 08:00 IST
-        const t1Start = new Date(baseDay.getTime());
-        const t1End = new Date(baseDay.getTime() + 2 * 3_600_000);
-        const t2Start = new Date(baseDay.getTime() + 2 * 3_600_000);
-        const t2End = new Date(baseDay.getTime() + 4 * 3_600_000);
-
+      // Minimal valid fixtures checked against 001–005 migrations
+      const scenId = (await client.query<{ id: string }>(`SELECT id FROM scenarios WHERE is_live = true LIMIT 1`)).rows[0].id;
+      const userId = (await client.query<{ id: string }>(
+        `INSERT INTO users (name, email, role, status) VALUES ('S5 Admin', 's5-admin@example.com', 'Admin', 'Active') RETURNING id`,
+      )).rows[0].id;
+      const divId = (await client.query<{ id: string }>(
+        `INSERT INTO divisions (code, name) VALUES ('S5-D', 'S5 Division') RETURNING id`,
+      )).rows[0].id;
+      const deptId = (await client.query<{ id: string }>(
+        `INSERT INTO departments (code, name, division_id) VALUES ('S5-DP', 'S5 Dept', $1) RETURNING id`,
+        [divId],
+      )).rows[0].id;
+      const calId = (await client.query<{ id: string }>(
+        `INSERT INTO shift_calendars (code, name) VALUES ('S5-CAL', 'S5 Cal') RETURNING id`,
+      )).rows[0].id;
+      for (let wd = 0; wd <= 6; wd++) {
         await client.query(
-          `INSERT INTO operation_schedules (operation_id, scenario_id, machine_id, planned_start, planned_end)
-           VALUES ($1, $3, $4, $5, $6), ($2, $3, $7, $8, $9)`,
-          [op1Id, op2Id, scenId, m1Id, t1Start.toISOString(), t1End.toISOString(), m2Id, t2Start.toISOString(), t2End.toISOString()],
+          `INSERT INTO shifts (calendar_id, shift_code, weekday, start_time, end_time) VALUES ($1, 'A', $2, '08:00', '18:00')`,
+          [calId, wd],
         );
-
-        // Verify ALL successor link types block moving op1 later in validateAndMoveOperationTx
-        const linkCases: Array<{ type: string; code: string; transferQty: number | null; ffLagMin: number | null; moveHours: number }> = [
-          { type: 'FS', code: 'R1a', transferQty: null, ffLagMin: null, moveHours: 1 },
-          { type: 'SS', code: 'R1b', transferQty: null, ffLagMin: null, moveHours: 3 },
-          { type: 'FF', code: 'R1c', transferQty: null, ffLagMin: null, moveHours: 3 },
-          { type: 'OVERLAP', code: 'R1d', transferQty: 50, ffLagMin: null, moveHours: 2 },
-          { type: 'SS_FF', code: 'R1f', transferQty: 50, ffLagMin: 30, moveHours: 2 },
-        ];
-        for (const lc of linkCases) {
-          await client.query(`DELETE FROM operation_links WHERE batch_id = $1`, [batchId]);
-          await client.query(
-            `INSERT INTO operation_links (batch_id, predecessor_operation_id, successor_operation_id, link_type, lag_min, transfer_qty, ff_lag_min)
-             VALUES ($1, $2, $3, $4, 0, $5, $6)`,
-            [batchId, op1Id, op2Id, lc.type, lc.transferQty, lc.ffLagMin],
-          );
-          const movedStart = new Date(t1Start.getTime() + lc.moveHours * 3_600_000).toISOString();
-          await assert.rejects(
-            () => validateAndMoveOperationTx(client, {
-              scenarioId: scenId,
-              operationId: op1Id,
-              machineId: m1Id,
-              plannedStartIso: movedStart,
-              userId,
-              userRole: 'Admin',
-            }),
-            (err: { status?: number; code?: string }) => {
-              assert.equal(err.status, 409, `Expected 409 for ${lc.type}`);
-              assert.equal(err.code, lc.code, `Expected code ${lc.code} for ${lc.type}, got ${err.code}`);
-              return true;
-            },
-          );
-        }
-
-        // Verify negative material return row allowed by ck_material_issues_qty_nonzero
-        await client.query(
-          `INSERT INTO material_requirements (job_id, batch_id, step_code, rm_item_id, required_qty, status, needed_by)
-           VALUES ($1, $2, 'S10', $3, 50, 'Short', $4)`,
-          [jobId, batchId, rmId, t1Start.toISOString()],
-        );
-        await client.query(
-          `INSERT INTO material_issues (job_id, batch_id, rm_item_id, qty, issued_by, cost_paise, is_return, reason)
-           VALUES ($1, $2, $3, -5, $4, -50000, true, 'Returned excess')`,
-          [jobId, batchId, rmId, userId],
-        );
-
-        // PR numbering
-        const pr1 = await generatePurchaseRequestNoTx(client, 2026);
-        const pr2 = await generatePurchaseRequestNoTx(client, 2026);
-        assert.equal(pr1, 'PR-2026-0001');
-        assert.equal(pr2, 'PR-2026-0002');
-
-        // Release batch
-        const rel = await releaseBatchTx(client, batchId, userId);
-        assert.equal(rel.status, 'Released');
-
-        // Alert evaluator deduplication (running twice does not duplicate active alerts)
-        const ev1 = await runAlertEvaluator(client);
-        assert.ok(ev1.raised >= 1, 'Expected at least A03 alert raised for Short material');
-        const ev2 = await runAlertEvaluator(client);
-        assert.equal(ev2.raised, 0, 'Alert evaluator must be idempotent');
-
-        await client.query('ROLLBACK');
-      } finally {
-        client.release();
       }
-    } finally {
-      await pool.end();
-      await cleanTestDatabase(origDbUrl);
-      restoreDatabaseUrlEnv(origDbUrl);
-    }
+      const mgId = (await client.query<{ id: string }>(
+        `INSERT INTO machine_groups (code, name, division_id) VALUES ('S5-MG', 'S5 Group', $1) RETURNING id`,
+        [divId],
+      )).rows[0].id;
+      const m1Id = (await client.query<{ id: string }>(
+        `INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, status) VALUES ('S5-M1', 'Machine 1', $1, $2, $3, 'Available') RETURNING id`,
+        [mgId, deptId, calId],
+      )).rows[0].id;
+      const m2Id = (await client.query<{ id: string }>(
+        `INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, status) VALUES ('S5-M2', 'Machine 2', $1, $2, $3, 'Available') RETURNING id`,
+        [mgId, deptId, calId],
+      )).rows[0].id;
+      const custId = (await client.query<{ id: string }>(
+        `INSERT INTO customers (code, name, priority_class) VALUES ('S5-C', 'S5 Cust', 'A') RETURNING id`,
+      )).rows[0].id;
+      const fgId = (await client.query<{ id: string }>(
+        `INSERT INTO items (code, name, item_type, uom, division_id) VALUES ('S5-FG', 'S5 FG', 'FG', 'nos', $1) RETURNING id`,
+        [divId],
+      )).rows[0].id;
+      const rmId = (await client.query<{ id: string }>(
+        `INSERT INTO items (code, name, item_type, uom, std_cost_paise) VALUES ('S5-RM', 'S5 RM', 'RM', 'kg', 10000) RETURNING id`,
+      )).rows[0].id;
+      const ordId = (await client.query<{ id: string }>(
+        `INSERT INTO orders (order_no, customer_id, division_id, order_type, status, order_date)
+         VALUES ('S5-SO-1', $1, $2, 'Regular', 'Confirmed', '2026-12-20') RETURNING id`,
+        [custId, divId],
+      )).rows[0].id;
+      const olId = (await client.query<{ id: string }>(
+        `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date, bom_pending, bom_pending_since, route_pending, route_pending_since)
+         VALUES ($1, 1, $2, 100, 'nos', '2027-01-31', true, now() - interval '5 days', true, now() - interval '5 days') RETURNING id`,
+        [ordId, fgId],
+      )).rows[0].id;
+      const jobId = (await client.query<{ id: string }>(
+        `INSERT INTO jobs (job_no, order_line_id, qty, due_date, status) VALUES ('S5-J1', $1, 100, '2027-01-31', 'Planned') RETURNING id`,
+        [olId],
+      )).rows[0].id;
+      const batchId = (await client.query<{ id: string }>(
+        `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status)
+         VALUES ($1, 1, 'S5-B1', 100, '2027-01-31', 'Planned') RETURNING id`,
+        [jobId],
+      )).rows[0].id;
+
+      const op1Id = (await client.query<{ id: string }>(
+        `INSERT INTO operations (batch_id, step_code, routing_seq, name, machine_group_id, planned_minutes, input_qty, output_qty, status)
+         VALUES ($1, 'S10', 10, 'Cut', $2, 120, 100, 100, 'Scheduled') RETURNING id`,
+        [batchId, mgId],
+      )).rows[0].id;
+      const op2Id = (await client.query<{ id: string }>(
+        `INSERT INTO operations (batch_id, step_code, routing_seq, name, machine_group_id, planned_minutes, input_qty, output_qty, status)
+         VALUES ($1, 'S20', 20, 'Bend', $2, 120, 100, 100, 'Scheduled') RETURNING id`,
+        [batchId, mgId],
+      )).rows[0].id;
+
+      const baseDay = new Date(Date.now() + 3 * 86_400_000);
+      baseDay.setUTCHours(2, 30, 0, 0); // 08:00 IST
+      const t1Start = new Date(baseDay.getTime());
+      const t1End = new Date(baseDay.getTime() + 2 * 3_600_000);
+      const t2Start = new Date(baseDay.getTime() + 2 * 3_600_000);
+      const t2End = new Date(baseDay.getTime() + 4 * 3_600_000);
+
+      await client.query(
+        `INSERT INTO operation_schedules (operation_id, scenario_id, machine_id, planned_start, planned_end)
+         VALUES ($1, $3, $4, $5, $6), ($2, $3, $7, $8, $9)`,
+        [op1Id, op2Id, scenId, m1Id, t1Start.toISOString(), t1End.toISOString(), m2Id, t2Start.toISOString(), t2End.toISOString()],
+      );
+
+      // Verify ALL successor link types block moving op1 later in validateAndMoveOperationTx
+      const linkCases: Array<{ type: string; code: string; transferQty: number | null; ffLagMin: number | null; moveHours: number }> = [
+        { type: 'FS', code: 'R1a', transferQty: null, ffLagMin: null, moveHours: 1 },
+        { type: 'SS', code: 'R1b', transferQty: null, ffLagMin: null, moveHours: 3 },
+        { type: 'FF', code: 'R1c', transferQty: null, ffLagMin: null, moveHours: 3 },
+        { type: 'OVERLAP', code: 'R1d', transferQty: 50, ffLagMin: null, moveHours: 2 },
+        { type: 'SS_FF', code: 'R1f', transferQty: 50, ffLagMin: 30, moveHours: 2 },
+      ];
+      for (const lc of linkCases) {
+        await client.query(`DELETE FROM operation_links WHERE batch_id = $1`, [batchId]);
+        await client.query(
+          `INSERT INTO operation_links (batch_id, predecessor_operation_id, successor_operation_id, link_type, lag_min, transfer_qty, ff_lag_min)
+           VALUES ($1, $2, $3, $4, 0, $5, $6)`,
+          [batchId, op1Id, op2Id, lc.type, lc.transferQty, lc.ffLagMin],
+        );
+        const movedStart = new Date(t1Start.getTime() + lc.moveHours * 3_600_000).toISOString();
+        await assert.rejects(
+          () => validateAndMoveOperationTx(client, {
+            scenarioId: scenId,
+            operationId: op1Id,
+            machineId: m1Id,
+            plannedStartIso: movedStart,
+            userId,
+            userRole: 'Admin',
+          }),
+          (err: { status?: number; code?: string }) => {
+            assert.equal(err.status, 409, `Expected 409 for ${lc.type}`);
+            assert.equal(err.code, lc.code, `Expected code ${lc.code} for ${lc.type}, got ${err.code}`);
+            return true;
+          },
+        );
+      }
+
+      // Verify negative material return row allowed by ck_material_issues_qty_nonzero
+      await client.query(
+        `INSERT INTO material_requirements (job_id, batch_id, step_code, rm_item_id, required_qty, status, needed_by)
+         VALUES ($1, $2, 'S10', $3, 50, 'Short', $4)`,
+        [jobId, batchId, rmId, t1Start.toISOString()],
+      );
+      await client.query(
+        `INSERT INTO material_issues (job_id, batch_id, rm_item_id, qty, issued_by, cost_paise, is_return, reason)
+         VALUES ($1, $2, $3, -5, $4, -50000, true, 'Returned excess')`,
+        [jobId, batchId, rmId, userId],
+      );
+
+      // Seed active downtime right now to exercise A05
+      await client.query(
+        `INSERT INTO machine_downtime (machine_id, start_at, end_at, reason, note)
+         VALUES ($1, now() - interval '30 minutes', now() + interval '2 hours', 'Breakdown', 'S5 alert check')`,
+        [m1Id],
+      );
+
+      // PR numbering
+      const pr1 = await generatePurchaseRequestNoTx(client, 2026);
+      const pr2 = await generatePurchaseRequestNoTx(client, 2026);
+      assert.equal(pr1, 'PR-2026-0001');
+      assert.equal(pr2, 'PR-2026-0002');
+
+      // Release batch
+      const rel = await releaseBatchTx(client, batchId, userId);
+      assert.equal(rel.status, 'Released');
+
+      // Alert evaluator raises A03, A05, A12, A23 and is idempotent on re-run
+      const ev1 = await runAlertEvaluator(client);
+      assert.ok(ev1.raised >= 3, `Expected A03/A05/A23 alerts raised, got ${ev1.raised}`);
+      const typesRes = await client.query<{ alert_type: string }>(
+        `SELECT DISTINCT alert_type FROM alerts WHERE is_active = true AND resolved_at IS NULL`,
+      );
+      const activeTypes = new Set(typesRes.rows.map((r) => r.alert_type));
+      assert.ok(activeTypes.has('A03'), `Expected A03 in active alerts, got ${[...activeTypes].join(',')}`);
+      assert.ok(activeTypes.has('A05'), `Expected A05 in active alerts, got ${[...activeTypes].join(',')}`);
+      assert.ok(activeTypes.has('A23'), `Expected A23 in active alerts, got ${[...activeTypes].join(',')}`);
+      const ev2 = await runAlertEvaluator(client);
+      assert.equal(ev2.raised, 0, 'Alert evaluator must be idempotent');
+    }, { cleanBefore: true, cleanAfter: true });
   });
 });

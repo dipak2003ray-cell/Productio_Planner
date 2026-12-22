@@ -23,9 +23,7 @@ import {
 import { canEdit, canView } from '../src/shared/rbac.js';
 import type { Role } from '../src/shared/constants.js';
 import { plan, type ScheduleInput } from '../src/engine/index.js';
-import { assertSeparateTestDatabase, getPool, isDatabaseConfigured } from '../src/server/db/pool.js';
-import { runMigrations } from '../src/server/db/migrate.js';
-import { restoreDatabaseUrlEnv } from './helpers/cleanTestDb.js';
+import { getPool, isDatabaseConfigured } from '../src/server/db/pool.js';
 import {
   allocateOrderNumber,
   cancelOrderTx,
@@ -316,24 +314,10 @@ if (requireDbTests && !testDbUrl) {
 }
 
 async function withRollbackTx(fn: (client: pg.PoolClient) => Promise<void>) {
-  assertSeparateTestDatabase();
-  const prevUrl = process.env.DATABASE_URL;
-  process.env.DATABASE_URL = testDbUrl;
-  const pool = new pg.Pool({ connectionString: testDbUrl });
-  let client: pg.PoolClient | null = null;
-  try {
-    await runMigrations();
-    client = await pool.connect();
-    await client.query('BEGIN');
+  const { withTestDbTransaction } = await import('./helpers/cleanTestDb.js');
+  await withTestDbTransaction(async (client) => {
     await fn(client);
-  } finally {
-    if (client) {
-      await client.query('ROLLBACK').catch(() => {});
-      client.release();
-    }
-    await pool.end().catch(() => {});
-    restoreDatabaseUrlEnv(prevUrl);
-  }
+  }, { cleanAfter: true });
 }
 
 async function seedFixtureInTx(client: pg.PoolClient) {

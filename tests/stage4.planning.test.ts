@@ -320,21 +320,8 @@ describe('Stage 4 — DB integration & 5,000-op performance', { skip: !hasTestDb
     if (!hasTestDb) {
       assert.fail('TEST_DATABASE_URL is required when REQUIRE_DB_TESTS=1');
     }
-    const { assertSeparateTestDatabase, getPool, isDatabaseConfigured } = await import('../src/server/db/pool.js');
-    const { runMigrations } = await import('../src/server/db/migrate.js');
-    const { restoreDatabaseUrlEnv } = await import('./helpers/cleanTestDb.js');
-    const { Pool } = await import('pg');
-
-    assertSeparateTestDatabase();
-    const origDbUrl = process.env.DATABASE_URL;
-    process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
-    const pool = new Pool({ connectionString: process.env.TEST_DATABASE_URL });
-    let client: import('pg').PoolClient | null = null;
-    try {
-      await runMigrations();
-      client = await pool.connect();
-      await client.query('BEGIN');
-
+    const { withTestDbTransaction } = await import('./helpers/cleanTestDb.js');
+    await withTestDbTransaction(async (client) => {
       // Check Stage 4 tables exist
       const tbls = await client.query<{ tablename: string }>(
         `SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename IN ('proposals','proposal_items','planning_saves','jobs_queue','operation_schedules')`,
@@ -457,17 +444,7 @@ describe('Stage 4 — DB integration & 5,000-op performance', { skip: !hasTestDb
       assert.ok(qRes.rows.length >= 5000, `Expected >=5000 scheduled ops returned, got ${qRes.rows.length}`);
       assert.ok(qMs < 2000, `5k schedule query window took ${qMs.toFixed(1)}ms`);
       assert.ok(insertMs < 15000, `5k insert took ${insertMs.toFixed(1)}ms`);
-    } finally {
-      if (client) {
-        await client.query('ROLLBACK').catch(() => {});
-        client.release();
-      }
-      await pool.end().catch(() => {});
-      if (isDatabaseConfigured()) {
-        await getPool().end().catch(() => {});
-      }
-      restoreDatabaseUrlEnv(origDbUrl);
-    }
+    }, { cleanAfter: true });
   });
 });
 
