@@ -44,7 +44,7 @@ export function MaterialsPage() {
   const [issueForm, setIssueForm] = useState({ store: '', qty: '', reason: '', note: '' });
 
   const [showAdj, setShowAdj] = useState(false);
-  const [adjForm, setAdjForm] = useState({ item_id: '', store: 'Main', type: 'Count correction' as 'Count correction' | 'Receipt', qty: '', unit_cost: '', reason: '' });
+  const [adjForm, setAdjForm] = useState({ item_id: '', store: '', type: 'Count correction' as 'Count correction' | 'Receipt', qty: '', unit_cost: '', reason: '' });
 
   const [prModal, setPrModal] = useState<{ item_id: string; item_name: string; qty: number; need_by: string; reason: string } | null>(null);
   const [markOrderedPr, setMarkOrderedPr] = useState<PurchaseRequestItem | null>(null);
@@ -133,7 +133,7 @@ export function MaterialsPage() {
       });
       showToast('Stock adjustment saved.');
       setShowAdj(false);
-      setAdjForm({ item_id: '', store: 'Main', type: 'Count correction', qty: '', unit_cost: '', reason: '' });
+      setAdjForm({ item_id: '', store: '', type: 'Count correction', qty: '', unit_cost: '', reason: '' });
       await loadAll();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Adjustment failed.', 'error');
@@ -424,7 +424,7 @@ export function MaterialsPage() {
                           type="button"
                           onClick={() => {
                             setIssueTarget({ row: q, isReturn: false });
-                            setIssueForm({ store: q.stores[0]?.store || 'Main', qty: String(q.to_issue), reason: '', note: '' });
+                            setIssueForm({ store: q.stores[0]?.store || '', qty: String(q.to_issue), reason: '', note: '' });
                           }}
                           className="px-2 py-1 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer"
                         >
@@ -435,7 +435,7 @@ export function MaterialsPage() {
                             type="button"
                             onClick={() => {
                               setIssueTarget({ row: q, isReturn: true });
-                              setIssueForm({ store: q.stores[0]?.store || 'Main', qty: String(q.issued_qty), reason: '', note: '' });
+                              setIssueForm({ store: q.stores[0]?.store || '', qty: String(q.issued_qty), reason: '', note: '' });
                             }}
                             className="px-2 py-1 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] cursor-pointer"
                           >
@@ -611,12 +611,15 @@ export function MaterialsPage() {
             <div><strong>Batch / Step:</strong> {issueTarget.row.batch_code} / {issueTarget.row.step_code}</div>
             <div><strong>Item:</strong> {issueTarget.row.item_name}</div>
             <label className="flex flex-col gap-1">Store
-              <select value={issueForm.store} onChange={(e) => setIssueForm((f) => ({ ...f, store: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
-                {issueTarget.row.stores.map((s) => (
-                  <option key={s.store} value={s.store}>{s.store} ({s.on_hand_qty} {issueTarget.row.uom})</option>
-                ))}
-                {issueTarget.row.stores.length === 0 && <option value="Main">Main</option>}
-              </select>
+              {issueTarget.row.stores.length > 0 ? (
+                <select required value={issueForm.store} onChange={(e) => setIssueForm((f) => ({ ...f, store: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+                  {issueTarget.row.stores.map((s) => (
+                    <option key={s.store} value={s.store}>{s.store} ({s.on_hand_qty} {issueTarget.row.uom})</option>
+                  ))}
+                </select>
+              ) : (
+                <input required placeholder="Enter store name" value={issueForm.store} onChange={(e) => setIssueForm((f) => ({ ...f, store: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+              )}
             </label>
             <label className="flex flex-col gap-1">Quantity
               <input type="number" step="0.001" required value={issueForm.qty} onChange={(e) => setIssueForm((f) => ({ ...f, qty: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
@@ -645,7 +648,7 @@ export function MaterialsPage() {
             </select>
           </label>
           <label className="flex flex-col gap-1">Store
-            <input required value={adjForm.store} onChange={(e) => setAdjForm((f) => ({ ...f, store: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            <input required placeholder="Enter store name" value={adjForm.store} onChange={(e) => setAdjForm((f) => ({ ...f, store: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
           </label>
           <label className="flex flex-col gap-1">Type
             <select value={adjForm.type} onChange={(e) => setAdjForm((f) => ({ ...f, type: e.target.value as 'Count correction' | 'Receipt' }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">

@@ -12,7 +12,7 @@ import {
   releaseBatchTx,
   runAlertEvaluator,
 } from '../stage5/service.js';
-import { ALERT_MESSAGES, computeCampaignSetups } from '../../shared/stage5.js';
+import { ALERT_MESSAGES, ALERT_NOTIFIED_ROLES, canUserSeeAlert, computeCampaignSetups } from '../../shared/stage5.js';
 import { toIstDateOnly } from '../../shared/orders.js';
 
 export const constraintRouter = Router();
@@ -86,6 +86,8 @@ constraintRouter.post('/constraint/pin', requireCapability('constraint_edit', 'e
       res.status(422).json({ error: { code: 'validation_error', message: 'Choose a resource to pin.' } });
       return;
     }
+    const prevSettings = await loadSettingsMap({ query });
+    const prevKey = String(prevSettings.constraint_last_key || '');
     await withTransaction(async (client) => {
       await client.query(
         `INSERT INTO settings (key, value, updated_by) VALUES ('constraint_mode', '"Pinned"'::jsonb, $1)
@@ -103,6 +105,22 @@ constraintRouter.post('/constraint/pin', requireCapability('constraint_edit', 'e
       );
     });
     const state = await computePlantConstraintState({ query });
+    const nextKey = state.constraint_resource_key || '';
+    if (prevKey && nextKey && prevKey !== nextKey) {
+      await query(
+        `INSERT INTO alerts (alert_type, entity_key, severity, message, created_by, updated_by)
+         VALUES ('A19', $1, 'Info', $2, $3, $3)
+         ON CONFLICT (alert_type, entity_key) WHERE is_active = true AND resolved_at IS NULL AND entity_key IS NOT NULL
+         DO UPDATE SET message = EXCLUDED.message, updated_at = now()`,
+        [`constraint_move:${nextKey}`, ALERT_MESSAGES.A19(prevKey, nextKey), req.user!.id],
+      );
+    }
+    await query(
+      `INSERT INTO settings (key, value, updated_by)
+       VALUES ('constraint_last_key', $1::jsonb, $2)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = $2`,
+      [JSON.stringify(nextKey), req.user!.id],
+    );
     res.json(state);
   } catch (err) {
     sendErr(res, err, next);
@@ -111,6 +129,8 @@ constraintRouter.post('/constraint/pin', requireCapability('constraint_edit', 'e
 
 constraintRouter.post('/constraint/unpin', requireCapability('constraint_edit', 'edit'), async (req, res, next) => {
   try {
+    const prevSettings = await loadSettingsMap({ query });
+    const prevKey = String(prevSettings.constraint_last_key || '');
     await withTransaction(async (client) => {
       await client.query(
         `INSERT INTO settings (key, value, updated_by) VALUES ('constraint_mode', '"Auto"'::jsonb, $1)
@@ -125,6 +145,22 @@ constraintRouter.post('/constraint/unpin', requireCapability('constraint_edit', 
       await writeAuditLog({ userId: req.user!.id, entity: 'constraint', action: 'Update', after: { mode: 'Auto' } }, client);
     });
     const state = await computePlantConstraintState({ query });
+    const nextKey = state.constraint_resource_key || '';
+    if (prevKey && nextKey && prevKey !== nextKey) {
+      await query(
+        `INSERT INTO alerts (alert_type, entity_key, severity, message, created_by, updated_by)
+         VALUES ('A19', $1, 'Info', $2, $3, $3)
+         ON CONFLICT (alert_type, entity_key) WHERE is_active = true AND resolved_at IS NULL AND entity_key IS NOT NULL
+         DO UPDATE SET message = EXCLUDED.message, updated_at = now()`,
+        [`constraint_move:${nextKey}`, ALERT_MESSAGES.A19(prevKey, nextKey), req.user!.id],
+      );
+    }
+    await query(
+      `INSERT INTO settings (key, value, updated_by)
+       VALUES ('constraint_last_key', $1::jsonb, $2)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = $2`,
+      [JSON.stringify(nextKey), req.user!.id],
+    );
     res.json(state);
   } catch (err) {
     sendErr(res, err, next);
@@ -389,10 +425,12 @@ constraintRouter.get('/alerts', requireCapability('alerts', 'view'), async (req,
       machine_id: string | null; machine_code: string | null; item_id: string | null;
       batch_id: string | null; operation_id: string | null; message: string;
       raised_at: Date; acknowledged_by: string | null; acknowledged_at: Date | null; resolved_at: Date | null;
+      created_by: string | null;
     }>(
       `SELECT a.id, a.alert_type, a.severity, a.order_id, o.order_no, a.job_id,
               a.machine_id, m.code AS machine_code, a.item_id, a.batch_id, a.operation_id,
-              a.message, a.raised_at, a.acknowledged_by, a.acknowledged_at, a.resolved_at
+              a.message, a.raised_at, a.acknowledged_by, a.acknowledged_at, a.resolved_at,
+              a.created_by
          FROM alerts a
          LEFT JOIN orders o ON o.id = a.order_id
          LEFT JOIN machines m ON m.id = a.machine_id
@@ -403,21 +441,31 @@ constraintRouter.get('/alerts', requireCapability('alerts', 'view'), async (req,
       [req.user!.id],
     );
 
-    const all = r.rows.map((a) => ({
-      ...a,
-      raised_at: new Date(a.raised_at).toISOString(),
-      acknowledged_at: a.acknowledged_at ? new Date(a.acknowledged_at).toISOString() : null,
-      resolved_at: a.resolved_at ? new Date(a.resolved_at).toISOString() : null,
-      link_path: a.order_no
-        ? `/orders/${encodeURIComponent(a.order_no)}`
-        : a.machine_code
-          ? `/machines/${encodeURIComponent(a.machine_code)}`
-          : a.item_id
-            ? '/materials'
-            : ['A16', 'A17', 'A18', 'A19'].includes(a.alert_type)
-              ? '/constraint'
-              : '/',
-    }));
+    const all = r.rows
+      .filter((a) =>
+        canUserSeeAlert({
+          alertType: a.alert_type,
+          userRole: req.user!.role,
+          userId: req.user!.id,
+          createdBy: a.created_by,
+        }),
+      )
+      .map((a) => ({
+        ...a,
+        notified_roles: ALERT_NOTIFIED_ROLES[a.alert_type] || [],
+        raised_at: new Date(a.raised_at).toISOString(),
+        acknowledged_at: a.acknowledged_at ? new Date(a.acknowledged_at).toISOString() : null,
+        resolved_at: a.resolved_at ? new Date(a.resolved_at).toISOString() : null,
+        link_path: a.order_no
+          ? `/orders/${encodeURIComponent(a.order_no)}`
+          : a.machine_code
+            ? `/machines/${encodeURIComponent(a.machine_code)}`
+            : a.item_id
+              ? '/materials'
+              : ['A16', 'A17', 'A18', 'A19'].includes(a.alert_type)
+                ? '/constraint'
+                : '/',
+      }));
 
     const counts = {
       open: all.filter((a) => !a.acknowledged_at).length,

@@ -9,6 +9,8 @@ import {
 } from '../src/shared/planning.js';
 import {
   ALERT_MESSAGES,
+  ALERT_NOTIFIED_ROLES,
+  canUserSeeAlert,
   classifyBufferZone,
   computeCampaignSetups,
   computeCrewLoadSplit,
@@ -21,6 +23,7 @@ import {
 import {
   plan,
   planWithDbr,
+  ropeGates,
   type ScheduleInput,
 } from '../src/engine/index.js';
 import {
@@ -734,6 +737,68 @@ describe('Stage 5 — Pure R8, R7, Campaigns, Constraint, Buffers & Alerts', () 
       if (origTest === undefined) delete process.env.TEST_DATABASE_URL;
       else process.env.TEST_DATABASE_URL = origTest;
     }
+  });
+
+  it('Section 18.1 alerts map to the right notified roles and scope A13 to importing user', () => {
+    for (let i = 1; i <= 23; i++) {
+      const code = `A${String(i).padStart(2, '0')}`;
+      assert.ok(code in ALERT_NOTIFIED_ROLES, `Missing role mapping for ${code}`);
+    }
+    assert.equal(canUserSeeAlert({ alertType: 'A03', userRole: 'Store', userId: 'u1' }), true);
+    assert.equal(canUserSeeAlert({ alertType: 'A03', userRole: 'Sales', userId: 'u2' }), false);
+    assert.equal(canUserSeeAlert({ alertType: 'A19', userRole: 'Mgmt', userId: 'u3' }), true);
+    assert.equal(canUserSeeAlert({ alertType: 'A13', userRole: 'Planner', userId: 'u1', createdBy: 'u1' }), true);
+    assert.equal(canUserSeeAlert({ alertType: 'A13', userRole: 'Planner', userId: 'u2', createdBy: 'u1' }), false);
+    assert.equal(canUserSeeAlert({ alertType: 'A13', userRole: 'Admin', userId: 'admin', createdBy: 'u1' }), true);
+  });
+
+  it('DBR Auto-plan engine constraint, buffer zone, and rope release match Stage 5 screen helpers on the same input', () => {
+    const input = makeBaseEngineInput({
+      calendar: {
+        baseDate: '2026-12-14',
+        horizonDays: 5,
+        shifts: [{ code: 'A', startMin: 8 * 60, endMin: 16 * 60, breaks: [] }],
+        holidays: [],
+        downtime: [],
+      },
+      machines: [
+        { id: 'M-CUT', group: 'CUT', activeShifts: ['A'], oee: 1.0, speedFactor: 1.0, status: 'Available' },
+        { id: 'M-PACK', group: 'PACK', activeShifts: ['A'], oee: 1.0, speedFactor: 1.0, status: 'Available' },
+      ],
+      routing: [
+        { productId: 'P1', opNo: 10, name: 'Cut', group: 'CUT', eligibleMachines: ['M-CUT'], setupMin: 0, repeatSetupMin: 0, runMinPerUnit: 20, yieldPct: 1, predecessors: [], relation: 'Start' },
+        { productId: 'P1', opNo: 20, name: 'Pack', group: 'PACK', eligibleMachines: ['M-PACK'], setupMin: 0, repeatSetupMin: 0, runMinPerUnit: 2, yieldPct: 1, predecessors: [10], relation: 'FS' },
+      ],
+      orders: [
+        { orderLine: 'B1', orderId: 'SO1', customer: 'C1', productId: 'P1', qty: 120, dueDay: 4, priority: 'A' },
+      ],
+    });
+
+    const dbr = planWithDbr(input, { rule: 'R14', oeeOn: true });
+    assert.equal(dbr.constraintGroup, 'CUT');
+
+    const groupScreen = designateConstraint({
+      mode: 'Auto',
+      constraintLoadThresholdPct: input.settings.constraintLoadThresholdPct,
+      nearConstraintLoadPct: input.settings.nearConstraintLoadPct,
+      resources: dbr.groupLoads.map((g) => ({
+        resource_key: g.group,
+        resource_name: g.group,
+        resource_type: 'Machine group' as const,
+        available_min: g.rawMin,
+        required_min: g.bookedMin + g.committedMin,
+      })),
+    });
+    assert.equal(groupScreen.constraint?.resource_key, dbr.constraintGroup);
+
+    for (const buf of dbr.buffers) {
+      assert.equal(
+        classifyBufferZone(Math.round(buf.penetration * 100), 33, 67),
+        buf.zone,
+      );
+    }
+    const baseGates = ropeGates(input, plan(input, { rule: 'R14', oeeOn: true }));
+    assert.deepEqual(dbr.ropeRelease, baseGates.release);
   });
 });
 

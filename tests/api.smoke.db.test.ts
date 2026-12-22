@@ -351,8 +351,16 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     assert.equal(apPoll.json.status, 'succeeded', `Auto-plan job failed: ${apPoll.text}`);
     const apResult = apPoll.json.result as Record<string, unknown>;
     assert.ok(apResult && ('note' in apResult) && ('toast' in apResult), 'Auto-plan result must include note and toast');
+    assert.ok(Array.isArray(apResult.batch_releases), 'Auto-plan result must include DBR batch_releases');
     const apApply = await checkRoute(adminB, 'POST', `/api/jobs/${apJobId}/apply`, { scenario_id: liveScenId });
     assert.equal(apApply.status, 200);
+    const conAfterApply = await checkRoute(adminB, 'GET', '/api/constraint/overview');
+    assert.equal(conAfterApply.status, 200);
+    const rqAfterApply = (conAfterApply.json.release_queue as Array<{ batch_id?: string; planned_release_date?: string | null }>) || [];
+    assert.ok(
+      rqAfterApply.some((r) => r.batch_id === batchId && r.planned_release_date !== null),
+      'Constraint release queue must receive DBR planned_release_date after Auto-plan apply',
+    );
 
     // 6. Drag-and-drop move: valid (respecting FS link op1 -> op2) + invalid (R5, R2, R18, R3, R1a successor)
     // Auto-plan placed op1 (Turn, 120m) before op2 (Finish Turn, 90m) on the same day.
@@ -446,7 +454,8 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const dtId = String((dtAdd.json.item as { id?: string })?.id || '');
     if (dtId) {
       await checkRoute(adminC, 'PATCH', `/api/downtime/${dtId}`, { note: 'smoke upd' });
-      await checkRoute(adminC, 'DELETE', `/api/downtime/${dtId}`);
+      const dtDel = await checkRoute(adminC, 'DELETE', `/api/downtime/${dtId}`);
+      assert.equal(dtDel.status, 204);
     }
 
     // Saved views + session
@@ -454,7 +463,10 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     assert.equal(svCreate.status, 201);
     const svId = String((svCreate.json.item as { id?: string })?.id || '');
     await checkRoute(adminC, 'GET', '/api/saved-views?kind=schedule');
-    if (svId) await checkRoute(adminC, 'DELETE', `/api/saved-views/${svId}`);
+    if (svId) {
+      const svDel = await checkRoute(adminC, 'DELETE', `/api/saved-views/${svId}`);
+      assert.equal(svDel.status, 204);
+    }
     await checkRoute(adminC, 'GET', '/api/planning/session');
     await checkRoute(adminC, 'PUT', '/api/planning/session', { scenario_id: liveScenId, marks: [{ machine_id: mA1Id, mark: 'skipped' }] });
     await checkRoute(adminC, 'POST', '/api/planning/session/reset', { scenario_id: liveScenId });
@@ -547,7 +559,7 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     assert.equal(impCommit.json.stock_imported, 1);
     assert.equal(impCommit.json.receipts_imported, 1);
 
-    await checkRoute(adminC, 'POST', '/api/materials/adjustments', {
+    const adjMat = await checkRoute(adminC, 'POST', '/api/materials/adjustments', {
       item_id: rmId,
       store: 'Main',
       type: 'Receipt',
@@ -555,6 +567,7 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       unit_cost: 120,
       reason: 'Smoke opening receipt',
     });
+    assert.equal(adjMat.status, 201, `Expected stock adjustment 201, got ${adjMat.status}: ${adjMat.text}`);
     const prCreate = await checkRoute(adminC, 'POST', '/api/materials/purchase-requests', {
       item_id: rmId,
       qty: 10,
@@ -610,6 +623,15 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       reason: 'Smoke return',
     });
     assert.equal(returnRes.status, 201, `Expected return 201, got ${returnRes.status}: ${returnRes.text}`);
+    const overIssue = await checkRoute(adminC, 'POST', '/api/materials/issue', {
+      requirement_id: matReqRow.id,
+      store: 'Main',
+      qty: 999999,
+      reason: 'Excess stock validation check',
+    });
+    assert.equal(overIssue.status, 422);
+    assert.equal((overIssue.json.error as { code?: string })?.code, 'stock_insufficient');
+    assert.match((overIssue.json.error as { message?: string })?.message || '', /^Not enough stock in Main: .* available\.$/);
 
     // Stage 5 RBAC checks (Operator cannot adjust stock or pin constraint)
     const opAdj = await req('POST', '/api/materials/adjustments', opUser, {
@@ -682,7 +704,7 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const lvApply = await checkRoute(adminC, 'POST', `/api/people/leaves/${lvId}/apply-replacements`, { replacements: [] });
     assert.equal(lvApply.status, 200);
     const lvDel = await checkRoute(adminC, 'DELETE', `/api/people/leaves/${lvId}`);
-    assert.equal(lvDel.status, 200);
+    assert.equal(lvDel.status, 204);
 
     // 8c. Constraint, Buffers, Rope & Campaigns
     const conOv = await checkRoute(adminC, 'GET', '/api/constraint/overview');
@@ -729,8 +751,10 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     await checkRoute(adminC, 'POST', '/api/alerts/evaluate', {});
     const alList = await checkRoute(adminC, 'GET', '/api/alerts?tab=open');
     assert.equal(alList.status, 200);
-    const firstAlertId = String(((alList.json.items as Array<{ id?: string }>) || [])[0]?.id || '');
+    const alItems = (alList.json.items as Array<{ id?: string; notified_roles?: string[] }>) || [];
+    const firstAlertId = String(alItems[0]?.id || '');
     assert.ok(firstAlertId, 'Expected at least one open alert after evaluate');
+    assert.ok(Array.isArray(alItems[0]?.notified_roles), 'Alerts must include notified_roles per Section 18.1');
     const snzRes = await checkRoute(adminC, 'POST', `/api/alerts/${firstAlertId}/snooze`, {});
     assert.equal(snzRes.status, 200);
     const ackRes = await checkRoute(adminC, 'POST', `/api/alerts/${firstAlertId}/acknowledge`, {});

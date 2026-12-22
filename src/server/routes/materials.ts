@@ -55,7 +55,7 @@ materialsRouter.get('/materials/overview', requireCapability('materials', 'view'
       `SELECT DISTINCT i.id, i.code, i.name, i.uom, i.item_type
          FROM items i
         WHERE i.is_active = true
-          AND (i.item_type IN ('Raw material', 'Bought-out', 'Semi-finished')
+          AND (i.item_type IN ('RM', 'SFG')
                OR EXISTS (SELECT 1 FROM stock_balances sb WHERE sb.item_id = i.id AND sb.is_active = true)
                OR EXISTS (SELECT 1 FROM material_requirements mr WHERE mr.rm_item_id = i.id AND mr.is_active = true))
         ORDER BY i.code`,
@@ -429,7 +429,7 @@ materialsRouter.post('/materials/issue', requireCapability('stock_adjust', 'edit
 
       const toIssue = Math.max(0, Number(mr.required_qty) - Number(mr.issued_qty));
       if (parsed.data.qty > toIssue + 1e-6 && (!parsed.data.reason || parsed.data.reason.length < 5)) {
-        throw new HttpError(422, 'reason_required', 'Issuing more than To issue requires a reason of at least 5 characters.');
+        throw new HttpError(422, 'reason_required', 'A reason of at least 5 characters is needed.');
       }
 
       const sbRes = await client.query<{ id: string; on_hand_qty: string; avg_cost_paise: string }>(
@@ -441,7 +441,7 @@ materialsRouter.post('/materials/issue', requireCapability('stock_adjust', 'edit
       const sb = sbRes.rows[0];
       if (!sb) throw new HttpError(422, 'no_stock', `No stock balance found for ${mr.item_name} in store ${parsed.data.store}.`);
       if (parsed.data.qty > Number(sb.on_hand_qty) + 1e-6) {
-        throw new HttpError(422, 'insufficient_stock', `Cannot issue ${parsed.data.qty} ${mr.uom}. Only ${Number(sb.on_hand_qty)} ${mr.uom} on hand in ${parsed.data.store}.`);
+        throw new HttpError(422, 'stock_insufficient', `Not enough stock in ${parsed.data.store}: ${Number(sb.on_hand_qty)} available.`);
       }
 
       const costPaise = Math.round(parsed.data.qty * Number(sb.avg_cost_paise));
@@ -661,7 +661,7 @@ materialsRouter.post('/materials/adjustments', requireCapability('stock_adjust',
       return { id, on_hand_qty: newQty, avg_cost_paise: newAvg };
     });
 
-    res.json({ ok: true, ...out });
+    res.status(201).json({ ok: true, ...out });
   } catch (err) {
     sendErr(res, err, next);
   }

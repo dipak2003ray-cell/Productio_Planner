@@ -19,6 +19,7 @@ interface RefItem {
   id: string;
   code?: string;
   name: string;
+  shifts?: Array<{ shift_code: string }>;
 }
 
 interface SkillsMatrixPayload {
@@ -128,13 +129,13 @@ export function PeoplePage() {
   const [pools, setPools] = useState<PoolsPayload | null>(null);
   const [newHeadcount, setNewHeadcount] = useState({
     calendar_id: '',
-    shift_code: 'A',
+    shift_code: '',
     skill_id: '',
     headcount: '0',
   });
   const [adjForm, setAdjForm] = useState({
     adj_date: toIstDateOnly(new Date()),
-    shift_code: 'A',
+    shift_code: '',
     skill_id: '',
     reduce_by: '1',
     reason: '',
@@ -151,14 +152,23 @@ export function PeoplePage() {
     setSkills(s.items || []);
     setEmployeesRef(e.items || []);
     setCalendars(c.items || []);
+    const firstShift = c.items?.[0]?.shifts?.[0]?.shift_code || '';
     if (!newHeadcount.calendar_id && c.items?.[0]?.id) {
-      setNewHeadcount((prev) => ({ ...prev, calendar_id: c.items[0].id }));
+      setNewHeadcount((prev) => ({
+        ...prev,
+        calendar_id: c.items[0].id,
+        shift_code: prev.shift_code || firstShift,
+      }));
+    } else if (!newHeadcount.shift_code && firstShift) {
+      setNewHeadcount((prev) => ({ ...prev, shift_code: firstShift }));
     }
     if (!newHeadcount.skill_id && s.items?.[0]?.id) {
       setNewHeadcount((prev) => ({ ...prev, skill_id: s.items[0].id }));
     }
     if (!adjForm.skill_id && s.items?.[0]?.id) {
-      setAdjForm((prev) => ({ ...prev, skill_id: s.items[0].id }));
+      setAdjForm((prev) => ({ ...prev, skill_id: s.items[0].id, shift_code: prev.shift_code || firstShift }));
+    } else if (!adjForm.shift_code && firstShift) {
+      setAdjForm((prev) => ({ ...prev, shift_code: firstShift }));
     }
     if (!leaveForm.employee_id && e.items?.[0]?.id) {
       setLeaveForm((prev) => ({ ...prev, employee_id: e.items[0].id }));
@@ -396,11 +406,11 @@ export function PeoplePage() {
 
   const handleAddHeadcountRow = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newHeadcount.calendar_id || !newHeadcount.skill_id) return;
+    if (!newHeadcount.calendar_id || !newHeadcount.skill_id || !newHeadcount.shift_code.trim()) return;
     await handleUpdateHeadcount(
       {
         calendar_id: newHeadcount.calendar_id,
-        shift_code: newHeadcount.shift_code.trim() || 'A',
+        shift_code: newHeadcount.shift_code.trim(),
         skill_id: newHeadcount.skill_id,
       },
       Math.max(0, Math.round(Number(newHeadcount.headcount) || 0)),
@@ -409,12 +419,16 @@ export function PeoplePage() {
 
   const handleAddAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!adjForm.shift_code.trim()) {
+      showToast('Enter a shift code.', 'error');
+      return;
+    }
     try {
       await apiFetch('/api/people/pools/adjustments', {
         method: 'POST',
         body: JSON.stringify({
           adj_date: adjForm.adj_date,
-          shift_code: adjForm.shift_code.trim() || 'A',
+          shift_code: adjForm.shift_code.trim(),
           skill_id: adjForm.skill_id,
           reduce_by: Math.max(0, Math.round(Number(adjForm.reduce_by) || 0)),
           reason: adjForm.reason.trim(),
@@ -1032,7 +1046,9 @@ export function PeoplePage() {
                     <span className="text-[var(--mu)]">Shift</span>
                     <input
                       type="text"
+                      required
                       maxLength={5}
+                      placeholder="Shift"
                       value={newHeadcount.shift_code}
                       onChange={(e) => setNewHeadcount((p) => ({ ...p, shift_code: e.target.value }))}
                       className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"

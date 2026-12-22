@@ -9,6 +9,7 @@ import {
   computeInputHash,
   plan,
   planWithDbr,
+  ropeGates,
   runLocalSearch,
   type CalendarConfig,
   type CalendarException,
@@ -28,6 +29,7 @@ import {
 } from '../../engine/index.js';
 import { HttpError, getLiveScenarioId, getNumberSetting, getBooleanSetting } from '../orders/service.js';
 import { toIstDateOnly, formatIstShortDate } from '../../shared/orders.js';
+import { ALERT_MESSAGES } from '../../shared/stage5.js';
 import {
   MOVE_MESSAGES,
   checkSuccessorLinkViolations,
@@ -603,10 +605,14 @@ export async function validateAndMoveOperationTx(
       );
     }
     if (!params.dryRun) {
+      const uRes = await client.query<{ name: string }>(`SELECT name FROM users WHERE id = $1`, [params.userId]);
+      const userName = uRes.rows[0]?.name || 'Supervisor';
       await client.query(
-        `INSERT INTO alerts (alert_type, severity, order_id, job_id, machine_id, message, created_by, updated_by)
-         VALUES ('A09', 'Warning', $1, $2, $3, $4, $5, $5)`,
-        [op.order_id, op.job_id, mach.id, `Frozen window override on ${op.order_no} (${op.name}): ${reason}`, params.userId],
+        `INSERT INTO alerts (alert_type, entity_key, severity, order_id, job_id, machine_id, operation_id, message, created_by, updated_by)
+         VALUES ('A09', $1, 'Info', $2, $3, $4, $5, $6, $7, $7)
+         ON CONFLICT (alert_type, entity_key) WHERE is_active = true AND resolved_at IS NULL AND entity_key IS NOT NULL
+         DO UPDATE SET message = EXCLUDED.message, updated_at = now(), updated_by = $7`,
+        [`frozen:${op.id}`, op.order_id, op.job_id, mach.id, op.id, ALERT_MESSAGES.A09(userName, op.name, reason), params.userId],
       );
     }
   }
@@ -820,6 +826,19 @@ export async function validateAndMoveOperationTx(
         WHERE id = $1`,
       [op.id, params.userId],
     );
+    if (warnings.length > 0 && params.force) {
+      const uRes = await client.query<{ name: string }>(`SELECT name FROM users WHERE id = $1`, [params.userId]);
+      const userName = uRes.rows[0]?.name || 'Planner';
+      for (const w of warnings) {
+        await client.query(
+          `INSERT INTO alerts (alert_type, entity_key, severity, order_id, job_id, machine_id, operation_id, message, created_by, updated_by)
+           VALUES ('A08', $1, 'Info', $2, $3, $4, $5, $6, $7, $7)
+           ON CONFLICT (alert_type, entity_key) WHERE is_active = true AND resolved_at IS NULL AND entity_key IS NOT NULL
+           DO UPDATE SET message = EXCLUDED.message, updated_at = now(), updated_by = $7`,
+          [`forced:${op.id}:${w.code}`, op.order_id, op.job_id, mach.id, op.id, ALERT_MESSAGES.A08(userName, op.name, w.message), params.userId],
+        );
+      }
+    }
     await writeAuditLog(
       {
         userId: params.userId,
@@ -1097,6 +1116,19 @@ export async function buildEngineInputForScenario(
     };
   });
 
+  let pinnedConstraintGroup: string | null = null;
+  if (settingsRaw.constraint_mode === 'Pinned') {
+    const rawKey = String(settingsRaw.constraint_pinned_resource || '');
+    if (rawKey.startsWith('group:')) {
+      const grpCode = rawKey.slice(6);
+      const grpRes = await runner.query<{ id: string }>(
+        `SELECT id FROM machine_groups WHERE is_active = true AND UPPER(code) = UPPER($1) LIMIT 1`,
+        [grpCode],
+      );
+      pinnedConstraintGroup = grpRes.rows[0]?.id ?? null;
+    }
+  }
+
   const input: ScheduleInput = {
     calendar: {
       baseDate,
@@ -1114,6 +1146,7 @@ export async function buildEngineInputForScenario(
     stock,
     committedLoad: [],
     orders,
+    pinnedConstraintGroup,
   };
 
   return { input, baseDateMs, opIdByJobStep, fixedOps, machineNameById };
@@ -1212,6 +1245,9 @@ export async function executeAutoPlanComputation(
   const seed = 42;
   let fallbackUsed: string | null = null;
   let chosenJobs: ReturnType<typeof planWithDbr>['jobs'] = [];
+  let dbrConstraintGroupId: string | null = null;
+  let dbrBuffers: ReturnType<typeof planWithDbr>['buffers'] = [];
+  let dbrRelease: Record<string, number> = {};
 
   try {
     if (input.calendar.shifts.length === 0 || input.orders.length === 0) {
@@ -1219,10 +1255,16 @@ export async function executeAutoPlanComputation(
     } else {
       const dbr = planWithDbr(input, { fixedOps, rule: 'R14', oeeOn: true });
       chosenJobs = dbr.jobs;
+      dbrConstraintGroupId = dbr.constraintGroup;
+      dbrBuffers = dbr.buffers;
+      dbrRelease = dbr.ropeRelease;
       const elapsedSec = (Date.now() - startWallMs) / 1000;
       if (elapsedSec < Math.max(0.5, timeLimitSec * 0.5) && input.orders.length <= 80 && dbr.jobs.length > 0) {
         const ls = runLocalSearch(input, { fixedOps, rule: 'R14', oeeOn: true, maxIterations: 25 });
-        chosenJobs = ls.jobs;
+        if (ls.objective.total < dbr.objective.total - 1e-6) {
+          chosenJobs = ls.jobs;
+          dbrRelease = ropeGates(input, ls).release;
+        }
       } else if (elapsedSec >= timeLimitSec) {
         fallbackUsed = 'G1';
       }
@@ -1231,6 +1273,7 @@ export async function executeAutoPlanComputation(
     fallbackUsed = 'G1';
     const quick = plan(input, { fixedOps, rule: 'R14', oeeOn: true });
     chosenJobs = quick.jobs;
+    dbrRelease = ropeGates(input, quick).release;
   }
 
   const placements: Array<{
@@ -1256,6 +1299,25 @@ export async function executeAutoPlanComputation(
     }
   }
 
+  const validBatchIds = new Set(input.orders.map((o) => o.orderLine));
+  const batchReleases = Object.entries(dbrRelease)
+    .filter(([batchId]) => validBatchIds.has(batchId))
+    .map(([batchId, relMin]) => ({
+      batch_id: batchId,
+      planned_release_date: fromMin(relMin, baseDateMs).toISOString(),
+    }));
+
+  let constraintGroupKey: string | null = null;
+  if (dbrConstraintGroupId) {
+    const cgRes = await query<{ code: string }>(`SELECT code FROM machine_groups WHERE id = $1`, [dbrConstraintGroupId]);
+    if (cgRes.rows[0]?.code) constraintGroupKey = `group:${cgRes.rows[0].code}`;
+  }
+  const bufferZones = {
+    Green: dbrBuffers.filter((b) => b.zone === 'Green').length,
+    Yellow: dbrBuffers.filter((b) => b.zone === 'Yellow').length,
+    Red: dbrBuffers.filter((b) => b.zone === 'Red').length,
+  };
+
   const inputHash = computeInputHash(input);
   const runRow = await query<{ id: string }>(
     `INSERT INTO plan_runs (engine_version, input_hash, seed, parameters, gates, fallback_used, created_by, updated_by)
@@ -1265,7 +1327,7 @@ export async function executeAutoPlanComputation(
       inputHash,
       seed,
       JSON.stringify({ scope: opts.scope, machineId: opts.machineId, groupId: opts.groupId, orderNo: opts.orderNo, timeLimitSec }),
-      JSON.stringify({ G1: fallbackUsed ? 'fallback' : 'ok' }),
+      JSON.stringify({ G1: fallbackUsed ? 'fallback' : 'ok', constraint_group: constraintGroupKey, buffer_zones: bufferZones }),
       fallbackUsed,
       userId,
     ],
@@ -1291,6 +1353,9 @@ export async function executeAutoPlanComputation(
 
   return {
     placements,
+    constraint_group: constraintGroupKey,
+    buffer_zones: bufferZones,
+    batch_releases: batchReleases,
     before: {
       late_ops: lateBeforeCount,
       late_orders: lateBeforeCount,
@@ -1329,6 +1394,7 @@ export async function applyAutoPlanPlacementsTx(
   scenarioId: string,
   placements: Array<{ operation_id: string; machine_id: string; planned_start: string; planned_end: string }>,
   userId: string,
+  batchReleases?: Array<{ batch_id: string; planned_release_date: string }>,
 ) {
   let applied = 0;
   for (const p of placements) {
@@ -1369,8 +1435,27 @@ export async function applyAutoPlanPlacementsTx(
       await client.query(`ROLLBACK TO SAVEPOINT sp_apply_op`);
     }
   }
+  let releaseDatesUpdated = 0;
+  if (batchReleases && batchReleases.length > 0) {
+    for (const rel of batchReleases) {
+      const upd = await client.query<{ id: string }>(
+        `UPDATE batches
+            SET planned_release_date = $2::timestamptz, updated_at = now(), updated_by = $3
+          WHERE id = $1 AND is_active = true AND status = 'Planned'
+          RETURNING id`,
+        [rel.batch_id, rel.planned_release_date, userId],
+      );
+      if (upd.rows[0]) {
+        await writeAuditLog(
+          { userId, entity: 'batch', entityId: rel.batch_id, action: 'Update', after: { planned_release_date: rel.planned_release_date, source: 'auto_plan_rope' } },
+          client,
+        );
+        releaseDatesUpdated += 1;
+      }
+    }
+  }
   await recalculateLiveSchedule(scenarioId, 'auto_plan', client);
-  return { applied };
+  return { applied, release_dates_updated: releaseDatesUpdated };
 }
 
 /**
@@ -1827,26 +1912,6 @@ export async function saveProposalTx(
       if (moved.warnings.length > 0) {
         for (const w of moved.warnings) {
           warnings.push({ operation_id: item.operation_id, code: w.code, message: w.message });
-          if (opts.acceptWarnings) {
-            const metaRes = await client.query<{ order_id: string; job_id: string }>(
-              `SELECT o.id AS order_id, j.id AS job_id
-                 FROM operations op
-                 JOIN batches b ON b.id = op.batch_id
-                 JOIN jobs j ON j.id = b.job_id
-                 JOIN order_lines ol ON ol.id = j.order_line_id
-                 JOIN orders o ON o.id = ol.order_id
-                WHERE op.id = $1`,
-              [item.operation_id],
-            );
-            const meta = metaRes.rows[0];
-            if (meta) {
-              await client.query(
-                `INSERT INTO alerts (alert_type, severity, order_id, job_id, machine_id, message, created_by, updated_by)
-                 VALUES ('A08', 'Warning', $1, $2, $3, $4, $5, $5)`,
-                [meta.order_id, meta.job_id, item.machine_id, `Forced save warning on ${item.order_no}: ${w.message}`, userId],
-              );
-            }
-          }
         }
       }
       savedOpIds.push(item.operation_id);

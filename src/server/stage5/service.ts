@@ -750,6 +750,9 @@ export async function runAlertEvaluator(
   const lowCoverDays = numSetting(settings, 'low_cover_days', 7);
   const pendingAlertDays = numSetting(settings, 'pending_alert_days', 3);
 
+  const atRiskBufferHours = numSetting(settings, 'at_risk_buffer_hours', 8);
+  const liveScenarioId = await getLiveScenarioId(runner);
+
   interface DesiredAlert {
     alert_type: string;
     entity_key: string;
@@ -775,13 +778,16 @@ export async function runAlertEvaluator(
     order_no: string;
     batch_no: number;
     step_code: string;
+    step_name: string | null;
     required_qty: string;
     allocated_qty: string;
     uom: string;
     needed_by: Date | null;
   }>(
     `SELECT mr.id, o.id AS order_id, mr.job_id, mr.batch_id, mr.rm_item_id AS item_id,
-            o.order_no, b.batch_no, mr.step_code, mr.required_qty, mr.allocated_qty, i.uom, mr.needed_by
+            o.order_no, b.batch_no, mr.step_code,
+            (SELECT op.name FROM operations op WHERE op.batch_id = mr.batch_id AND op.step_code = mr.step_code AND op.is_active = true LIMIT 1) AS step_name,
+            mr.required_qty, mr.allocated_qty, i.uom, mr.needed_by
        FROM material_requirements mr
        JOIN batches b ON b.id = mr.batch_id
        JOIN jobs j ON j.id = mr.job_id
@@ -791,19 +797,138 @@ export async function runAlertEvaluator(
       WHERE mr.is_active = true AND mr.status = 'Short'
         AND o.is_active = true AND o.status NOT IN ('Cancelled', 'Closed', 'Despatched')`,
   );
+  const shortMatOrderReasons = new Map<string, string>();
   for (const r of shortMatRes.rows) {
     const within24h = r.needed_by ? new Date(r.needed_by).getTime() - now.getTime() <= 86_400_000 : false;
     const byStr = r.needed_by ? formatIstDateTimeShort(r.needed_by) : 'soon';
+    const shortQty = Math.max(0, Math.round((Number(r.required_qty) - Number(r.allocated_qty)) * 1000) / 1000);
+    const stepLabel = r.step_name || r.step_code;
     desired.push({
       alert_type: 'A03',
       entity_key: `mr:${r.id}`,
       severity: within24h ? 'Critical' : 'Warning',
-      message: ALERT_MESSAGES.A03Stage(r.order_no, r.batch_no, r.step_code, Number(r.required_qty), r.uom, byStr),
+      message: ALERT_MESSAGES.A03Stage(r.order_no, r.batch_no, stepLabel, shortQty, r.uom, byStr),
       order_id: r.order_id,
       job_id: r.job_id,
       batch_id: r.batch_id,
       item_id: r.item_id,
     });
+    if (!shortMatOrderReasons.has(r.order_id)) {
+      shortMatOrderReasons.set(r.order_id, 'Short material');
+    }
+  }
+
+  // A04: Scheduled operations in the next 3 days with fewer assigned operators than needed
+  const understaffedOrderIds = new Set<string>();
+  if (liveScenarioId) {
+    const staffRes = await runner.query<{
+      op_id: string;
+      op_name: string;
+      order_id: string;
+      job_id: string;
+      machine_id: string;
+      machine_name: string;
+      planned_start: Date;
+      operators_needed: number;
+      assigned_hc: string;
+    }>(
+      `SELECT op.id AS op_id, op.name AS op_name, o.id AS order_id, j.id AS job_id,
+              os.machine_id, m.name AS machine_name, os.planned_start, op.operators_needed,
+              COALESCE((SELECT SUM(a.headcount) FROM assignments a
+                         WHERE a.operation_id = op.id AND a.scenario_id = $1 AND a.is_active = true), 0)::text AS assigned_hc
+         FROM operations op
+         JOIN operation_schedules os ON os.operation_id = op.id AND os.scenario_id = $1 AND os.is_active = true
+         JOIN machines m ON m.id = os.machine_id
+         JOIN batches b ON b.id = op.batch_id
+         JOIN jobs j ON j.id = b.job_id
+         JOIN order_lines ol ON ol.id = j.order_line_id
+         JOIN orders o ON o.id = ol.order_id
+        WHERE op.is_active = true AND o.is_active = true
+          AND o.status IN ('Confirmed', 'Released', 'In production')
+          AND op.status IN ('Scheduled', 'Ready')
+          AND os.planned_start >= $2::timestamptz
+          AND os.planned_start <= $2::timestamptz + interval '3 days'`,
+      [liveScenarioId, now.toISOString()],
+    );
+    for (const s of staffRes.rows) {
+      const have = Number(s.assigned_hc || 0);
+      const need = Number(s.operators_needed || 0);
+      if (need > 0 && have < need) {
+        understaffedOrderIds.add(s.order_id);
+        desired.push({
+          alert_type: 'A04',
+          entity_key: `op_staff:${s.op_id}`,
+          severity: 'Warning',
+          message: ALERT_MESSAGES.A04(s.op_name, s.machine_name, formatIstDateTimeShort(s.planned_start), have, need),
+          order_id: s.order_id,
+          job_id: s.job_id,
+          machine_id: s.machine_id,
+          operation_id: s.op_id,
+        });
+      }
+    }
+  }
+
+  // A01 (Predicted late, R12) & A02 (At risk, R13)
+  if (liveScenarioId) {
+    const ordTimingRes = await runner.query<{
+      order_id: string;
+      order_no: string;
+      due_date: Date | string;
+      lead_time_buffer_min: number;
+      max_end: Date | null;
+      has_unscheduled: boolean;
+    }>(
+      `SELECT o.id AS order_id, o.order_no,
+              MIN(b.due_date) AS due_date,
+              MAX(COALESCE(i.lead_time_buffer_min, 0))::int AS lead_time_buffer_min,
+              MAX(os.planned_end) AS max_end,
+              BOOL_OR(os.planned_end IS NULL) AS has_unscheduled
+         FROM orders o
+         JOIN order_lines ol ON ol.order_id = o.id AND ol.is_active = true
+         JOIN items i ON i.id = ol.item_id
+         JOIN jobs j ON j.order_line_id = ol.id AND j.is_active = true
+         JOIN batches b ON b.job_id = j.id AND b.is_active = true
+         JOIN operations op ON op.batch_id = b.id AND op.is_active = true AND op.status <> 'Cancelled'
+         LEFT JOIN operation_schedules os ON os.operation_id = op.id AND os.scenario_id = $1 AND os.is_active = true
+        WHERE o.is_active = true AND o.status IN ('Confirmed', 'Released', 'In production')
+        GROUP BY o.id, o.order_no`,
+      [liveScenarioId],
+    );
+    for (const o of ordTimingRes.rows) {
+      const dueStr = asDateStr(o.due_date);
+      const dueMs = Date.parse(`${dueStr}T23:59:00+05:30`);
+      const bufMs = Math.max(0, Number(o.lead_time_buffer_min || 0)) * 60_000;
+      const endMs = o.max_end ? new Date(o.max_end).getTime() : null;
+      if (endMs !== null && endMs + bufMs > dueMs) {
+        const daysLate = Math.max(1, Math.ceil((endMs + bufMs - dueMs) / 86_400_000));
+        desired.push({
+          alert_type: 'A01',
+          entity_key: `late_ord:${o.order_id}`,
+          severity: 'Critical',
+          message: ALERT_MESSAGES.A01(o.order_no, daysLate),
+          order_id: o.order_id,
+        });
+      } else {
+        let riskReason: string | null = null;
+        if (shortMatOrderReasons.has(o.order_id)) {
+          riskReason = shortMatOrderReasons.get(o.order_id)!;
+        } else if (understaffedOrderIds.has(o.order_id)) {
+          riskReason = 'Understaffed operation';
+        } else if (endMs !== null && endMs + bufMs > dueMs - atRiskBufferHours * 3_600_000) {
+          riskReason = `Inside ${atRiskBufferHours}h risk buffer`;
+        }
+        if (riskReason) {
+          desired.push({
+            alert_type: 'A02',
+            entity_key: `risk_ord:${o.order_id}`,
+            severity: 'Warning',
+            message: ALERT_MESSAGES.A02(o.order_no, riskReason),
+            order_id: o.order_id,
+          });
+        }
+      }
+    }
   }
 
   // A05: Active downtime right now
@@ -943,8 +1068,60 @@ export async function runAlertEvaluator(
     }
   }
 
+  // A16: Constraint machine idle > 30 min inside working time while released constraint operation exists
+  const constraintGroupMeta = cState.load.find((x) => x.resource_key === cState.constraint_resource_key && x.group_id);
+  if (constraintGroupMeta?.group_id) {
+    const releasedWaiting = cState.drum.filter((d) =>
+      d.idle_reason === 'Waiting for material' ||
+      d.idle_reason === 'Waiting for upstream' ||
+      d.idle_reason === 'No operator' ||
+      d.idle_reason === 'Not started',
+    );
+    const relBatchCheck = await runner.query<{ id: string }>(
+      `SELECT op.id FROM operations op
+         JOIN batches b ON b.id = op.batch_id
+        WHERE op.is_active = true AND b.is_active = true
+          AND b.status IN ('Released', 'In progress')
+          AND op.machine_group_id = $1
+          AND op.status IN ('Unscheduled', 'Scheduled', 'Ready')
+        LIMIT 1`,
+      [constraintGroupMeta.group_id],
+    );
+    if (relBatchCheck.rows.length > 0) {
+      const todayStr = toIstDateOnly(now);
+      const baseMs = Date.parse(`${todayStr}T00:00:00+05:30`);
+      const nowMin = Math.round((now.getTime() - baseMs) / 60_000);
+      const { calendars, machinesRaw } = await buildMachineCalendarMap(runner, todayStr, 2);
+      const gMachines = machinesRaw.filter((m) => m.machine_group_id === constraintGroupMeta.group_id && m.status === 'Available');
+      const downIds = new Set(dtNowRes.rows.map((d) => d.machine_id));
+      for (const m of gMachines) {
+        if (downIds.has(m.id)) continue;
+        const cal = calendars.get(m.id);
+        if (!cal || nowMin < 30 || cal.workingMinutes(nowMin - 30, nowMin) < 29) continue;
+        const busyRes = await runner.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt
+             FROM operations op
+             JOIN operation_schedules os ON os.operation_id = op.id AND os.is_active = true
+            WHERE op.is_active = true AND os.machine_id = $1
+              AND (op.status = 'Running' OR (op.actual_end IS NOT NULL AND op.actual_end >= $2::timestamptz - interval '30 minutes'))`,
+          [m.id, now.toISOString()],
+        );
+        if (Number(busyRes.rows[0]?.cnt || 0) === 0) {
+          const reason = releasedWaiting[0]?.idle_reason || 'No work planned';
+          desired.push({
+            alert_type: 'A16',
+            entity_key: `constraint_idle:${m.id}`,
+            severity: 'Critical',
+            message: ALERT_MESSAGES.A16(m.name, reason),
+            machine_id: m.id,
+          });
+        }
+      }
+    }
+  }
+
   // Upsert desired alerts & resolve stale auto-managed ones
-  const managedTypes = ['A03', 'A05', 'A06', 'A12', 'A17', 'A18', 'A23'];
+  const managedTypes = ['A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A12', 'A16', 'A17', 'A18', 'A23'];
   const activeKeys = new Set<string>();
   let raised = 0;
 

@@ -636,3 +636,49 @@ export const ALERT_MESSAGES = {
   A23: (orderNo: string, lineNo: number, kind: 'BOM' | 'route', days: number) =>
     `Order ${orderNo} line ${lineNo} has been waiting for its ${kind} for ${days} days.`,
 };
+
+/**
+ * Section 18.1 Notified roles per alert code (A01–A23).
+ * Admin always receives all alerts for oversight; A13 is scoped to the user who ran the import.
+ */
+export const ALERT_NOTIFIED_ROLES: Record<string, string[]> = {
+  A01: ['Planner', 'Sales'],
+  A02: ['Planner'],
+  A03: ['Planner', 'Purchase', 'Store'],
+  A04: ['Planner', 'Supervisor'],
+  A05: ['Planner', 'Supervisor'],
+  A06: ['Supervisor'],
+  A07: ['Supervisor', 'Planner'],
+  A08: ['Planner'],
+  A09: ['Planner'],
+  A10: ['Store', 'Planner'],
+  A11: ['Store', 'Planner', 'Finance'],
+  A12: ['Purchase', 'Store'],
+  A13: [], // scoped to importing user (created_by)
+  A14: ['Admin'],
+  A15: ['Supervisor', 'Planner'],
+  A16: ['Planner', 'Supervisor'],
+  A17: ['Planner', 'Sales'],
+  A18: ['Planner'],
+  A19: ['Planner', 'Mgmt'],
+  A20: ['Supervisor'],
+  A21: ['Planner', 'Sales'],
+  A22: ['Planner', 'Sales'],
+  A23: ['Planner', 'Sales'],
+};
+
+export function canUserSeeAlert(params: {
+  alertType: string;
+  userRole: string;
+  userId: string;
+  createdBy?: string | null;
+}): boolean {
+  if (params.userRole === 'Admin') return true;
+  if (params.alertType === 'A13') {
+    return Boolean(params.createdBy && params.createdBy === params.userId);
+  }
+  const roles = ALERT_NOTIFIED_ROLES[params.alertType];
+  if (!roles || roles.length === 0) return true;
+  return roles.includes(params.userRole);
+}
+

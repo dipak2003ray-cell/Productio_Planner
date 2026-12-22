@@ -304,7 +304,7 @@ peopleRouter.put('/people/skills-matrix', requireCapability('people', 'edit'), a
         client,
       );
     });
-    res.json({ ok: true });
+    res.status(204).end();
   } catch (err) {
     sendErr(res, err, next);
   }
@@ -533,12 +533,65 @@ peopleRouter.post('/people/leaves/:id/apply-replacements', requireCapability('le
     const applied = await withTransaction(async (client) => {
       let count = 0;
       for (const r of parsed.data.replacements) {
+        const aRes = await client.query<{
+          id: string;
+          scenario_id: string;
+          operation_id: string;
+          employee_id: string | null;
+          skill_id: string;
+          skill_name: string;
+          role: 'Operator' | 'Helper';
+          planned_start: Date;
+          planned_end: Date;
+        }>(
+          `SELECT a.id, a.scenario_id, a.operation_id, a.employee_id, a.skill_id, s.name AS skill_name,
+                  a.role, os.planned_start, os.planned_end
+             FROM assignments a
+             JOIN skills s ON s.id = a.skill_id
+             JOIN operation_schedules os ON os.operation_id = a.operation_id AND os.scenario_id = a.scenario_id AND os.is_active = true
+            WHERE a.id = $1 AND a.is_active = true FOR UPDATE OF a`,
+          [r.assignment_id],
+        );
+        const a = aRes.rows[0];
+        if (!a) {
+          throw new HttpError(404, 'not_found', 'Assignment not found.');
+        }
+
+        const startMs = new Date(a.planned_start).getTime();
+        const endMs = new Date(a.planned_end).getTime();
+        const emps = await loadNamedEmployees(client, a.scenario_id, startMs, endMs);
+        const target = emps.find((e) => e.id === r.replacement_id);
+        if (!target) {
+          throw new HttpError(404, 'not_found', 'Replacement employee not found.');
+        }
+
+        const check = validateNamedAssignmentR7({
+          employee: target,
+          requiredSkillId: a.skill_id,
+          requiredSkillName: a.skill_name,
+          minSkillLevel: 1,
+          role: a.role,
+          opStartMs: startMs,
+          opEndMs: endMs,
+          ignoreOperationId: a.operation_id,
+        });
+        if (!check.ok) {
+          throw new HttpError(409, check.code, check.message);
+        }
+
         await client.query(
           `UPDATE assignments SET employee_id = $2, updated_at = now(), updated_by = $3 WHERE id = $1 AND is_active = true`,
           [r.assignment_id, r.replacement_id, req.user!.id],
         );
         await writeAuditLog(
-          { userId: req.user!.id, entity: 'assignment', entityId: r.assignment_id, action: 'Update', after: { replacement_id: r.replacement_id, leave_id: req.params.id } },
+          {
+            userId: req.user!.id,
+            entity: 'assignment',
+            entityId: r.assignment_id,
+            action: 'Update',
+            before: { employee_id: a.employee_id },
+            after: { replacement_id: r.replacement_id, leave_id: req.params.id },
+          },
           client,
         );
         count += 1;
@@ -637,7 +690,7 @@ peopleRouter.get('/people/pools', requireCapability('people', 'view'), async (_r
     const scenarioId = (await getLiveScenarioId({ query })) || '00000000-0000-0000-0000-000000000000';
     const bookedRes = await query<{ d: string; shift_code: string; skill_code: string; hc: string }>(
       `SELECT to_char(os.planned_start AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS d,
-              COALESCE(a.shift_code, 'A') AS shift_code,
+              COALESCE(a.shift_code, '') AS shift_code,
               s.code AS skill_code,
               SUM(a.headcount)::text AS hc
          FROM assignments a

@@ -726,7 +726,7 @@ planningRouter.delete('/downtime/:id', requireCapability('machine_view', 'edit')
       await writeAuditLog({ userId: req.user!.id, entity: 'machine_downtime', entityId: String(req.params.id), action: 'Delete' }, client);
       await recalculateLiveSchedule(null, 'downtime', client);
     });
-    res.json({ ok: true });
+    res.status(204).end();
   } catch (err) {
     sendHttpErr(res, err, next);
   }
@@ -1063,8 +1063,12 @@ planningRouter.post('/jobs/:id/apply', requireCapability('planning_actions', 'ed
       res.status(422).json({ error: { code: 'validation_error', message: 'Job has not finished successfully.' } });
       return;
     }
-    const result = job.result as { placements?: Array<{ operation_id: string; machine_id: string; planned_start: string; planned_end: string }> } | null;
+    const result = job.result as {
+      placements?: Array<{ operation_id: string; machine_id: string; planned_start: string; planned_end: string }>;
+      batch_releases?: Array<{ batch_id: string; planned_release_date: string }>;
+    } | null;
     const placements = result?.placements || [];
+    const batchReleases = result?.batch_releases || [];
     const asNewScenarioName = typeof req.body?.as_new_scenario_name === 'string' ? req.body.as_new_scenario_name.trim() : '';
 
     const out = await withTransaction(async (client) => {
@@ -1073,7 +1077,7 @@ planningRouter.post('/jobs/:id/apply', requireCapability('planning_actions', 'ed
         const scen = await createScenarioTx(client, { name: asNewScenarioName, basedOnId: targetScenarioId, userId: req.user!.id });
         targetScenarioId = scen.id;
       }
-      const applied = await applyAutoPlanPlacementsTx(client, targetScenarioId, placements, req.user!.id);
+      const applied = await applyAutoPlanPlacementsTx(client, targetScenarioId, placements, req.user!.id, batchReleases);
       return { scenario_id: targetScenarioId, ...applied };
     });
     res.json(out);
