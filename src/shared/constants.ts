@@ -142,6 +142,7 @@ export const SETTINGS_DEFINITIONS: SettingDefinition[] = [
   { key: 'w_wait_constraint', label: 'Weight: wait on constraint', type: 'number', defaultValue: 10, help: 'Penalty per waiting hour on constraint (D42).', min: 0, group: 'Optimiser' },
   { key: 'w_wait', label: 'Weight: wait elsewhere', type: 'number', defaultValue: 2, help: 'Penalty per waiting hour elsewhere (D42).', min: 0, group: 'Optimiser' },
   { key: 'optimiser_time_limit_sec', label: 'Optimiser time limit (sec)', type: 'number', defaultValue: 30, help: 'Maximum time for one optimiser run.', min: 1, group: 'Optimiser' },
+  { key: 'job_stuck_timeout_minutes', label: 'Stuck job timeout (min)', type: 'number', defaultValue: 10, help: 'Minutes without progress before a running background planning job is marked failed.', min: 1, max: 120, group: 'Optimiser' },
   { key: 'solver_enabled', label: 'CP-SAT solver enabled', type: 'boolean', defaultValue: false, help: 'Override: false by default. CP-SAT stage is not built; heuristic + local search runs instead.', group: 'Optimiser' },
   { key: 'solver_deterministic', label: 'Deterministic solver limit', type: 'boolean', defaultValue: true, help: 'Repeatable deterministic run limit (31.5).', group: 'Optimiser' },
   { key: 'solver_random_seed', label: 'Solver random seed', type: 'number', defaultValue: 1, help: 'Fixed seed for repeatable plans (31.5).', min: 0, group: 'Optimiser' },

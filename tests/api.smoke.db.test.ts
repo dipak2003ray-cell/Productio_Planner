@@ -7,7 +7,7 @@ import { runMigrations } from '../src/server/db/migrate.js';
 import { createApiApp } from '../src/server/app.js';
 import { hashPassword, hashToken } from '../src/server/auth/password.js';
 import { SESSION_COOKIE_NAME, CSRF_COOKIE_NAME, CSRF_HEADER_NAME } from '../src/server/auth/cookies.js';
-import { processPlanningJob } from '../src/server/planning/queue.js';
+import { recoverStuckJobs, startPlanningJobWorker } from '../src/server/planning/queue.js';
 import { cleanTestDatabase, restoreDatabaseUrlEnv } from './helpers/cleanTestDb.js';
 
 const testDbUrl = process.env.TEST_DATABASE_URL?.trim();
@@ -58,6 +58,7 @@ function nextWeekdayIso(daysAhead = 2): string {
 describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DATABASE_URL)', { skip: !testDbUrl ? 'TEST_DATABASE_URL is not configured in Secrets.' : false }, () => {
   const origDbUrl = process.env.DATABASE_URL;
   let dbVerified = false;
+  let stopWorker: (() => Promise<void>) | null = null;
   let server: http.Server | null = null;
   let baseUrl = '';
 
@@ -90,8 +91,41 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     return { status: res.status, json, text };
   }
 
+  async function waitForJobDone(
+    creds: SessionCreds,
+    jobId: string,
+    timeoutMs = 60_000,
+  ): Promise<{ status: number; json: Record<string, unknown>; text: string }> {
+    const deadline = Date.now() + timeoutMs;
+    let last = await checkRoute(creds, 'GET', `/api/jobs/${jobId}`);
+    while (
+      Date.now() < deadline &&
+      (last.json.status === 'queued' || last.json.status === 'running')
+    ) {
+      await new Promise((r) => setTimeout(r, 250));
+      last = await checkRoute(creds, 'GET', `/api/jobs/${jobId}`);
+    }
+    return last;
+  }
+
+  // Note: waitForJobDone closes over checkRoute declared inside the test; keep standalone helper below.
+  let activeCheckRoute:
+    | ((creds: SessionCreds | null, method: string, path: string, body?: unknown, expectedMaxStatus?: number) => Promise<{ status: number; json: Record<string, unknown>; text: string }>)
+    | null = null;
+  const checkRoute = (
+    creds: SessionCreds | null,
+    method: string,
+    path: string,
+    body?: unknown,
+    expectedMaxStatus = 499,
+  ) => activeCheckRoute!(creds, method, path, body, expectedMaxStatus);
+
   after(async () => {
     try {
+      if (stopWorker) {
+        await stopWorker().catch(() => {});
+        stopWorker = null;
+      }
       if (server) {
         await new Promise<void>((resolve) => server!.close(() => resolve()));
         server = null;
@@ -112,6 +146,7 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     dbVerified = true;
     process.env.DATABASE_URL = testDbUrl;
     await runMigrations();
+    stopWorker = startPlanningJobWorker(250);
 
     const app = createApiApp();
     server = app.listen(0);
@@ -205,7 +240,7 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const errors: string[] = [];
     let calls = 0;
 
-    async function checkRoute(
+    async function checkRouteImpl(
       creds: SessionCreds | null,
       method: string,
       path: string,
@@ -220,6 +255,7 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       }
       return r;
     }
+    activeCheckRoute = checkRouteImpl;
 
     // 1. Auth & permission checks
     const unauth = await req('GET', '/api/orders', null);
@@ -306,13 +342,12 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const pAvailRes = await checkRoute(adminB, 'GET', `/api/planning/machines/${mA1Id}/available`);
     assert.equal(pAvailRes.status, 200);
 
-    // 5. Auto-plan end-to-end through jobs_queue
+    // 5. Auto-plan end-to-end through jobs_queue using the real worker + polling (up to 60s)
     const apStart = await checkRoute(adminB, 'POST', '/api/auto-plan', { scope: 'all', scenario_id: liveScenId, time_limit_sec: 10 });
     assert.equal(apStart.status, 202);
     const apJobId = String(apStart.json.id || apStart.json.job_id || '');
     assert.ok(apJobId, 'POST /api/auto-plan must return id and job_id');
-    await processPlanningJob(apJobId);
-    const apPoll = await checkRoute(adminB, 'GET', `/api/jobs/${apJobId}`);
+    const apPoll = await waitForJobDone(adminB, apJobId, 60_000);
     assert.equal(apPoll.status, 200);
     assert.equal(apPoll.json.status, 'succeeded', `Auto-plan job failed: ${apPoll.text}`);
     const apResult = apPoll.json.result as Record<string, unknown>;
@@ -422,8 +457,8 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     });
     const propJobId = String(propStart.json.id || propStart.json.job_id || '');
     assert.ok(propJobId);
-    await processPlanningJob(propJobId);
-    const propJob = await checkRoute(adminC, 'GET', `/api/jobs/${propJobId}`);
+    const propJob = await waitForJobDone(adminC, propJobId, 60_000);
+    assert.equal(propJob.json.status, 'succeeded', `Proposal job failed: ${propJob.text}`);
     const propId = String(((propJob.json.result as { proposal_id?: string })?.proposal_id) || '');
     if (propId) {
       await checkRoute(adminC, 'GET', '/api/planning/proposals');
@@ -447,6 +482,28 @@ describe('Stages 1–4 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     await checkRoute(adminC, 'POST', `/api/batches/${batchId}/split`, { split_qty: 20 });
     await checkRoute(adminC, 'POST', `/api/operations/${op1Id}/unschedule`, { scenario_id: liveScenId });
     await checkRoute(adminC, 'POST', `/api/orders/${ordNo}/expedite`, { reason: 'Smoke expedite' });
+
+    // Stuck-job recovery: stale 'running' job is marked 'failed', fresh 'running' job is untouched
+    const staleJob = (await query<{ id: string }>(
+      `INSERT INTO jobs_queue (job_type, status, payload, started_at, updated_at, created_by, updated_by)
+       VALUES ('auto_plan', 'running', $1::jsonb, now() - interval '20 minutes', now() - interval '20 minutes', $2, $2)
+       RETURNING id`,
+      [JSON.stringify({ scenarioId: liveScenId, userId: adminC.userId }), adminC.userId],
+    )).rows[0].id;
+    const freshJob = (await query<{ id: string }>(
+      `INSERT INTO jobs_queue (job_type, status, payload, started_at, updated_at, created_by, updated_by)
+       VALUES ('auto_plan', 'running', $1::jsonb, now(), now(), $2, $2)
+       RETURNING id`,
+      [JSON.stringify({ scenarioId: liveScenId, userId: adminC.userId }), adminC.userId],
+    )).rows[0].id;
+    const recovered = await recoverStuckJobs(10);
+    assert.ok(recovered >= 1, 'Expected stale running job to be recovered');
+    const staleRow = (await query<{ status: string; error_message: string | null }>(`SELECT status, error_message FROM jobs_queue WHERE id = $1`, [staleJob])).rows[0];
+    assert.equal(staleRow.status, 'failed');
+    assert.match(staleRow.error_message || '', /stopped making progress/i);
+    const freshRow = (await query<{ status: string }>(`SELECT status FROM jobs_queue WHERE id = $1`, [freshJob])).rows[0];
+    assert.equal(freshRow.status, 'running');
+    await checkRoute(adminC, 'POST', `/api/jobs/${freshJob}/cancel`, {});
 
     assert.ok(calls >= 60, `Expected >= 60 API calls, ran ${calls}`);
     assert.equal(errors.length, 0, `API smoke test found errors:\n${errors.join('\n')}`);

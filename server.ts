@@ -8,6 +8,7 @@ import { isDatabaseConfigured } from './src/server/db/pool.js';
 import { runMigrations } from './src/server/db/migrate.js';
 import { ensureEnvAdminUser } from './src/server/auth/routes.js';
 import { runHoldAutoExpiryJob, runHoldEndingSoonAlertJob } from './src/server/orders/service.js';
+import { startPlanningJobWorker } from './src/server/planning/queue.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,6 +36,12 @@ async function startServer() {
       };
       setTimeout(runHoldChecks, 15_000).unref();
       setInterval(runHoldChecks, 15 * 60_000).unref();
+      const stopPlanningWorker = startPlanningJobWorker(2_000);
+      const shutdownWorker = () => {
+        void stopPlanningWorker().catch(() => {});
+      };
+      process.once('SIGTERM', shutdownWorker);
+      process.once('SIGINT', shutdownWorker);
     } catch (err) {
       console.error(
         JSON.stringify({

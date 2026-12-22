@@ -1,12 +1,68 @@
 import { query } from '../db/pool.js';
-import { HttpError } from '../orders/service.js';
+import { getNumberSetting, HttpError } from '../orders/service.js';
 import { executeAutoPlanComputation, generateProposalInDb } from './service.js';
 
 export type PlanningJobType = 'auto_plan' | 'proposal';
 
+const DEFAULT_STUCK_JOB_TIMEOUT_MINUTES = 10;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+
+export function formatReadableJobError(err: unknown, jobType?: PlanningJobType): string {
+  if (err instanceof HttpError) {
+    return err.message;
+  }
+  const pgCode = typeof err === 'object' && err && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  if (/^(42|22|23|08|57|53)/.test(pgCode)) {
+    const label = jobType === 'proposal' ? 'Proposal generation' : 'Auto-plan';
+    return `${label} failed due to a database error. Check your plant/schedule data and try again.`;
+  }
+  const raw = err instanceof Error ? err.message : String(err || '');
+  const firstLine = raw.split(/\r?\n/)[0]?.trim() || '';
+  if (!firstLine) {
+    return jobType === 'proposal'
+      ? 'Proposal generation failed due to an unexpected engine error.'
+      : 'Auto-plan failed due to an unexpected engine error.';
+  }
+  return firstLine.length > 240 ? `${firstLine.slice(0, 237)}...` : firstLine;
+}
+
+/**
+ * Mark any running job that has had no progress heartbeat for longer than
+ * `job_stuck_timeout_minutes` (default 10) as failed so stopped/restarted servers
+ * never leave scenarios permanently blocked.
+ */
+export async function recoverStuckJobs(timeoutMinutesOverride?: number): Promise<number> {
+  const rawMinutes = timeoutMinutesOverride !== undefined
+    ? timeoutMinutesOverride
+    : await getNumberSetting({ query }, 'job_stuck_timeout_minutes', DEFAULT_STUCK_JOB_TIMEOUT_MINUTES);
+  const timeoutMinutes = Math.max(1, Math.floor(Number.isFinite(rawMinutes) ? rawMinutes : DEFAULT_STUCK_JOB_TIMEOUT_MINUTES));
+
+  const res = await query<{ id: string }>(
+    `UPDATE jobs_queue
+        SET status = 'failed',
+            error_message = $2,
+            finished_at = now(),
+            updated_at = now()
+      WHERE status = 'running'
+        AND is_active = true
+        AND updated_at < now() - ($1::int * interval '1 minute')
+      RETURNING id`,
+    [
+      timeoutMinutes,
+      `Job stopped making progress for more than ${timeoutMinutes} minute${timeoutMinutes === 1 ? '' : 's'} and was marked failed. Please run it again.`,
+    ],
+  );
+  const count = res.rowCount ?? res.rows.length;
+  if (count > 0) {
+    console.warn(JSON.stringify({ level: 'warn', msg: `Recovered ${count} stuck planning job(s)`, timeoutMinutes }));
+  }
+  return count;
+}
+
 /**
  * Enqueue an auto_plan or proposal job in PostgreSQL `jobs_queue`.
- * Refuses with exact spec message if a job is already running for the same scenario (Section 15.1).
+ * Recovers stuck running jobs first, then refuses with exact spec message if
+ * an active job is already running for the same scenario (Section 15.1).
  */
 export async function enqueuePlanningJob(params: {
   jobType: PlanningJobType;
@@ -15,6 +71,8 @@ export async function enqueuePlanningJob(params: {
   payload: Record<string, unknown>;
   runImmediately?: boolean;
 }): Promise<{ id: string; job_id: string; status: string }> {
+  await recoverStuckJobs();
+
   const existing = await query<{ id: string }>(
     `SELECT id FROM jobs_queue
       WHERE job_type = $1
@@ -45,7 +103,9 @@ export async function enqueuePlanningJob(params: {
 }
 
 /**
- * Execute a queued job from `jobs_queue` (callable both by background runner and directly in tests).
+ * Execute a queued job from `jobs_queue` (callable both by the background worker and directly).
+ * Periodically refreshes `updated_at` as a progress heartbeat so stuck-job recovery
+ * only triggers on jobs whose execution actually stalled or lost its server process.
  */
 export async function processPlanningJob(jobId: string): Promise<{ status: string; result: unknown }> {
   const claimed = await query<{
@@ -65,6 +125,14 @@ export async function processPlanningJob(jobId: string): Promise<{ status: strin
     const cur = await query<{ status: string; result: unknown }>(`SELECT status, result FROM jobs_queue WHERE id = $1`, [jobId]);
     return { status: cur.rows[0]?.status || 'not_found', result: cur.rows[0]?.result || null };
   }
+
+  const heartbeat = setInterval(() => {
+    void query(
+      `UPDATE jobs_queue SET updated_at = now() WHERE id = $1 AND status = 'running'`,
+      [jobId],
+    ).catch(() => {});
+  }, HEARTBEAT_INTERVAL_MS);
+  heartbeat.unref();
 
   try {
     let result: unknown;
@@ -99,7 +167,7 @@ export async function processPlanningJob(jobId: string): Promise<{ status: strin
       throw new Error(`Unsupported job type: ${job.job_type}`);
     }
 
-    // Only write succeeded if job wasn't cancelled while running
+    // Only write succeeded if job wasn't cancelled or recovered while running
     const fin = await query<{ status: string; result: unknown }>(
       `UPDATE jobs_queue
           SET status = 'succeeded', result = $2::jsonb, finished_at = now(), updated_at = now()
@@ -109,18 +177,91 @@ export async function processPlanningJob(jobId: string): Promise<{ status: strin
     );
     return fin.rows[0] || { status: 'cancelled', result: null };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const readable = formatReadableJobError(err, job.job_type);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        msg: 'Planning job failed',
+        jobId,
+        jobType: job.job_type,
+        detail: err instanceof Error ? err.message : String(err),
+      }),
+    );
     await query(
       `UPDATE jobs_queue
           SET status = 'failed', error_message = $2, finished_at = now(), updated_at = now()
         WHERE id = $1 AND status = 'running'`,
-      [jobId, msg],
-    );
-    return { status: 'failed', result: { error: msg } };
+      [jobId, readable],
+    ).catch(() => {});
+    return { status: 'failed', result: { error: readable } };
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
+/**
+ * Recover stuck jobs and process any queued planning jobs sequentially.
+ */
+export async function drainQueuedPlanningJobs(limit = 5): Promise<number> {
+  await recoverStuckJobs();
+  const pending = await query<{ id: string }>(
+    `SELECT id FROM jobs_queue
+      WHERE status = 'queued' AND is_active = true
+      ORDER BY created_at ASC
+      LIMIT $1`,
+    [Math.max(1, limit)],
+  );
+  let processed = 0;
+  for (const row of pending.rows) {
+    await processPlanningJob(row.id);
+    processed += 1;
+  }
+  return processed;
+}
+
+/**
+ * Starts the background planning job worker loop used by both the live server and tests.
+ * Recovers stuck jobs and drains queued jobs left behind across restarts.
+ * Returns an async stop function that waits for any in-flight tick to finish cleanly.
+ */
+export function startPlanningJobWorker(intervalMs = 2_000): () => Promise<void> {
+  let stopped = false;
+  let activeTick: Promise<void> | null = null;
+
+  const runTick = () => {
+    if (stopped || activeTick) return;
+    activeTick = (async () => {
+      try {
+        await drainQueuedPlanningJobs(5);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            level: 'error',
+            msg: 'Planning job worker tick failed',
+            detail: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      } finally {
+        activeTick = null;
+      }
+    })();
+  };
+
+  runTick();
+  const timer = setInterval(runTick, Math.max(100, intervalMs));
+  timer.unref();
+
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    if (activeTick) {
+      await activeTick;
+    }
+  };
+}
+
 export async function getPlanningJob(jobId: string) {
+  await recoverStuckJobs().catch(() => {});
   const r = await query<{
     id: string;
     job_type: string;

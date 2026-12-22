@@ -80,7 +80,13 @@ export function AutoPlanModal({
           window.clearInterval(timerRef.current);
           timerRef.current = null;
         }
-        showToast(err instanceof Error ? err.message : 'Unable to check job status.', 'error');
+        const message = err instanceof Error ? err.message : 'Unable to check job status.';
+        setJob((prev) => ({
+          id: prev?.id || jobId,
+          status: 'failed',
+          error_message: message,
+        }));
+        showToast(message, 'error');
       }
     };
     poll();

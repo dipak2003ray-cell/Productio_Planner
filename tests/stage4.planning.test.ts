@@ -484,5 +484,28 @@ describe('Stage 4 — API Contract & Schema Regression Guards', () => {
     assert.ok(planningSrc.includes("requireCapability('day_plan', 'view')"), 'day-plan must use day_plan capability');
     assert.ok(planningSrc.includes("planningRouter.get('/planning/session'"), 'GET /planning/session must exist');
   });
+
+  it('defines job_stuck_timeout_minutes setting and formats readable job errors without raw DB internals', async () => {
+    const { SETTINGS_DEFINITIONS } = await import('../src/shared/constants.js');
+    const { formatReadableJobError } = await import('../src/server/planning/queue.js');
+    const { HttpError } = await import('../src/server/orders/service.js');
+
+    const setting = SETTINGS_DEFINITIONS.find((s) => s.key === 'job_stuck_timeout_minutes');
+    assert.ok(setting, 'job_stuck_timeout_minutes setting must exist');
+    assert.equal(setting.defaultValue, 10);
+
+    assert.equal(
+      formatReadableJobError(new HttpError(422, 'bad_input', 'No machines configured.'), 'auto_plan'),
+      'No machines configured.',
+    );
+    assert.match(
+      formatReadableJobError(Object.assign(new Error('column "foo" does not exist'), { code: '42703' }), 'auto_plan'),
+      /database error/i,
+    );
+    assert.equal(
+      formatReadableJobError(new Error('Calendar has no shifts\n  at stack line'), 'auto_plan'),
+      'Calendar has no shifts',
+    );
+  });
 });
 
