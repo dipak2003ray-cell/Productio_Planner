@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Download, Plus, Upload } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
@@ -20,7 +20,11 @@ type Tab = 'overview' | 'shortages' | 'issue_queue' | 'purchase_requests';
 
 export function MaterialsPage() {
   const { canEdit, showToast } = useAuth();
-  const [tab, setTab] = useState<Tab>('overview');
+  const [searchParams] = useSearchParams();
+  const [tab, setTab] = useState<Tab>(() => {
+    const q = searchParams.get('tab');
+    return q === 'shortages' || q === 'issue_queue' || q === 'purchase_requests' || q === 'overview' ? q : 'overview';
+  });
   const [statusFilter, setStatusFilter] = useState('');
   const [search, setSearch] = useState('');
   const [overview, setOverview] = useState<MaterialOverviewRow[]>([]);
@@ -49,6 +53,8 @@ export function MaterialsPage() {
   const [prModal, setPrModal] = useState<{ item_id: string; item_name: string; qty: number; need_by: string; reason: string } | null>(null);
   const [markOrderedPr, setMarkOrderedPr] = useState<PurchaseRequestItem | null>(null);
   const [poForm, setPoForm] = useState({ po_no: '', supplier: '', ordered_qty: '', expected_date: '' });
+  const [editingReceipt, setEditingReceipt] = useState<MaterialSupplyReceipt | null>(null);
+  const [receiptForm, setReceiptForm] = useState({ po_no: '', supplier: '', qty: '', expected_date: '', status: 'Open' });
 
   const [showImport, setShowImport] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
@@ -194,6 +200,30 @@ export function MaterialsPage() {
       await loadAll();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to cancel PR.', 'error');
+    }
+  };
+
+  const handleSaveReceipt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingReceipt) return;
+    try {
+      await apiFetch(`/api/materials/receipts/${encodeURIComponent(editingReceipt.id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          po_no: receiptForm.po_no.trim(),
+          supplier: receiptForm.supplier.trim(),
+          qty: Number(receiptForm.qty),
+          expected_date: receiptForm.expected_date,
+          status: receiptForm.status,
+        }),
+      });
+      showToast('Expected receipt updated.');
+      const curItemId = drawerItem?.item.id;
+      setEditingReceipt(null);
+      if (curItemId) await openItemDrawer(curItemId);
+      await loadAll();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to update expected receipt.', 'error');
     }
   };
 
@@ -591,9 +621,29 @@ export function MaterialsPage() {
                 <div>
                   <div className="font-semibold mb-1">Open expected receipts</div>
                   {drawerItem.receipts.length === 0 ? <div className="text-[var(--mu)]">No open receipts.</div> : drawerItem.receipts.map((r) => (
-                    <div key={r.id} className="flex justify-between py-1 border-b border-[var(--ln)]/50">
+                    <div key={r.id} className="flex items-center justify-between gap-2 py-1 border-b border-[var(--ln)]/50">
                       <span>{r.po_no} · {r.supplier}</span>
-                      <span className="tabular-nums">{r.qty} on {r.expected_date}</span>
+                      <div className="flex items-center gap-2">
+                        <span className="tabular-nums">{r.qty} on {r.expected_date}</span>
+                        {canProcessPr && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingReceipt(r);
+                              setReceiptForm({
+                                po_no: r.po_no,
+                                supplier: r.supplier,
+                                qty: String(r.qty),
+                                expected_date: r.expected_date.slice(0, 10),
+                                status: r.status || 'Open',
+                              });
+                            }}
+                            className="px-2 py-0.5 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                        )}
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -744,6 +794,36 @@ export function MaterialsPage() {
             </div>
           )}
         </div>
+      </Drawer>
+      {/* Edit Expected Receipt Drawer */}
+      <Drawer open={Boolean(editingReceipt)} title="Edit expected receipt" widthClass="max-w-sm" onClose={() => setEditingReceipt(null)}>
+        {editingReceipt && (
+          <form onSubmit={handleSaveReceipt} className="flex flex-col gap-2.5 text-xs">
+            <label className="flex flex-col gap-1">PO number
+              <input required value={receiptForm.po_no} onChange={(e) => setReceiptForm((f) => ({ ...f, po_no: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <label className="flex flex-col gap-1">Supplier
+              <input required value={receiptForm.supplier} onChange={(e) => setReceiptForm((f) => ({ ...f, supplier: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <label className="flex flex-col gap-1">Quantity
+              <input type="number" step="0.001" required value={receiptForm.qty} onChange={(e) => setReceiptForm((f) => ({ ...f, qty: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <label className="flex flex-col gap-1">Expected date
+              <input type="date" required value={receiptForm.expected_date} onChange={(e) => setReceiptForm((f) => ({ ...f, expected_date: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <label className="flex flex-col gap-1">Status
+              <select value={receiptForm.status} onChange={(e) => setReceiptForm((f) => ({ ...f, status: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+                <option value="Open">Open</option>
+                <option value="Received">Received</option>
+                <option value="Cancelled">Cancelled</option>
+              </select>
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditingReceipt(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+              <button type="submit" className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Save</button>
+            </div>
+          </form>
+        )}
       </Drawer>
     </div>
   );

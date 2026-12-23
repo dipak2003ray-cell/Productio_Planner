@@ -1,14 +1,17 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
-import { Edit, Play, UserPlus, Split, Merge, CheckCircle2 } from 'lucide-react';
-import { apiFetch } from '../lib/api';
+import { Edit, Play, UserPlus, Split, Merge, CheckCircle2, Truck, Trash2, Download } from 'lucide-react';
+import { apiFetch, exportRowsToCsv } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { VirtualGantt, type GanttBar, type GanttRow } from '../components/VirtualGantt';
 import { OperationDrawer } from '../components/OperationDrawer';
 import { RoutingGraphPreview } from '../components/RoutingGraphPreview';
+import { DespatchModal } from '../components/DespatchModal';
 import { Drawer } from '../components/Drawer';
 import { formatIstDateTimeShort } from '../shared/planning';
 import { toIstDateOnly } from '../shared/orders';
+import { formatInrPaise } from '../shared/metrics';
+import type { DespatchRecordDto, DueForDespatchBatchRow } from '../shared/apiTypes';
 
 interface OrderViewPayload {
   order: {
@@ -119,13 +122,41 @@ interface OrderViewPayload {
   }>;
 }
 
-const TABS = ['overview', 'operations', 'routing', 'materials', 'progress', 'despatches', 'history'] as const;
+const TABS = ['overview', 'operations', 'routing', 'materials', 'progress', 'despatches', 'capital', 'history'] as const;
 type TabKey = (typeof TABS)[number];
+
+interface OrderCapitalDetailPayload {
+  order_no: string;
+  first_issue_date: string | null;
+  end_date: string | null;
+  summary: {
+    avg_blocked_paise: number;
+    peak_paise: number;
+    peak_date: string | null;
+    capital_days: number;
+    cost_of_capital_paise: number;
+    days_blocked: number;
+  };
+  daily: Array<{
+    date: string;
+    rm_paise: number;
+    conv_paise: number;
+    despatched_paise: number;
+    blocked_paise: number;
+    fg_waiting_paise: number;
+    wip_paise: number;
+    idle_rm_paise: number;
+    advance_paise: number;
+    net_paise: number;
+  }>;
+}
 
 export function OrderViewPage() {
   const { orderNo } = useParams<{ orderNo?: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { showToast, canEdit, canView } = useAuth();
+  const { user, showToast, canEdit, canView } = useAuth();
+  const isAdmin = user?.role === 'Admin';
+  const canCapital = canView('capital');
 
   const rawTab = searchParams.get('tab') as TabKey | null;
   const tab: TabKey = rawTab && TABS.includes(rawTab) ? rawTab : 'overview';
@@ -147,6 +178,61 @@ export function OrderViewPage() {
     note: '',
   });
 
+  // Despatch tab state
+  const [despCtx, setDespCtx] = useState<{ batches: DueForDespatchBatchRow[]; despatches: DespatchRecordDto[] } | null>(null);
+  const [showDespatchModal, setShowDespatchModal] = useState(false);
+  const [editDespatch, setEditDespatch] = useState<DespatchRecordDto | null>(null);
+  const [editDespForm, setEditDespForm] = useState<{
+    despatch_date: string;
+    vehicle_no: string;
+    note: string;
+    reason: string;
+    lines: Array<{ batch_id: string; batch_code: string; qty: string }>;
+  } | null>(null);
+  const [deleteDespatchTarget, setDeleteDespatchTarget] = useState<DespatchRecordDto | null>(null);
+  const [deleteDespReason, setDeleteDespReason] = useState('');
+  const [despConflictBanner, setDespConflictBanner] = useState('');
+
+  // Capital tab state
+  const [capitalData, setCapitalData] = useState<OrderCapitalDetailPayload | null>(null);
+  const [capitalLoading, setCapitalLoading] = useState(false);
+  const [capitalForbidden, setCapitalForbidden] = useState(false);
+
+  const loadDespatches = async () => {
+    if (!orderNo) return;
+    try {
+      const ctx = await apiFetch<{ batches: DueForDespatchBatchRow[]; despatches: DespatchRecordDto[] }>(
+        `/api/orders/${encodeURIComponent(orderNo)}/despatches`,
+      );
+      setDespCtx({ batches: ctx.batches || [], despatches: ctx.despatches || [] });
+      setDespConflictBanner('');
+    } catch {
+      // non-blocking
+    }
+  };
+
+  const loadCapital = async () => {
+    if (!orderNo) return;
+    if (!canCapital) {
+      setCapitalForbidden(true);
+      return;
+    }
+    setCapitalLoading(true);
+    setCapitalForbidden(false);
+    try {
+      const res = await apiFetch<OrderCapitalDetailPayload>(`/api/orders/${encodeURIComponent(orderNo)}/capital`);
+      setCapitalData(res);
+    } catch (err) {
+      if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 403) {
+        setCapitalForbidden(true);
+      } else {
+        showToast(err instanceof Error ? err.message : 'Unable to load cost & capital.', 'error');
+      }
+    } finally {
+      setCapitalLoading(false);
+    }
+  };
+
   const load = async () => {
     if (!orderNo) return;
     setLoading(true);
@@ -163,7 +249,13 @@ export function OrderViewPage() {
 
   useEffect(() => {
     load();
+    loadDespatches();
   }, [orderNo]);
+
+  useEffect(() => {
+    if (tab === 'capital') loadCapital();
+    if (tab === 'despatches') loadDespatches();
+  }, [tab, orderNo, canCapital]);
 
   const ganttData = useMemo(() => {
     if (!data) return { rows: [] as GanttRow[], bars: [] as GanttBar[], startMs: Date.now(), endMs: Date.now() + 7 * 86_400_000 };
@@ -330,6 +422,60 @@ export function OrderViewPage() {
     }
   };
 
+  const handleSaveEditDespatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editDespatch || !editDespForm) return;
+    try {
+      await apiFetch(`/api/despatches/${encodeURIComponent(editDespatch.id)}`, {
+        method: 'PATCH',
+        headers: { 'If-Match': String(editDespatch.version) },
+        body: JSON.stringify({
+          despatch_date: editDespForm.despatch_date,
+          vehicle_no: editDespForm.vehicle_no.trim() || undefined,
+          note: editDespForm.note.trim() || undefined,
+          reason: editDespForm.reason.trim(),
+          version: editDespatch.version,
+          lines: editDespForm.lines.map((l) => ({ batch_id: l.batch_id, qty: Number(l.qty) || 0 })),
+        }),
+      });
+      showToast(`Despatch ${editDespatch.despatch_no} updated.`);
+      setEditDespatch(null);
+      setEditDespForm(null);
+      await load();
+      await loadDespatches();
+    } catch (err) {
+      if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 409) {
+        setDespConflictBanner(err instanceof Error ? err.message : 'Record changed by another user. Reload to see the latest.');
+      }
+      showToast(err instanceof Error ? err.message : 'Unable to update despatch.', 'error');
+    }
+  };
+
+  const handleConfirmDeleteDespatch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!deleteDespatchTarget) return;
+    try {
+      await apiFetch(`/api/despatches/${encodeURIComponent(deleteDespatchTarget.id)}`, {
+        method: 'DELETE',
+        headers: { 'If-Match': String(deleteDespatchTarget.version) },
+        body: JSON.stringify({
+          reason: deleteDespReason.trim(),
+          version: deleteDespatchTarget.version,
+        }),
+      });
+      showToast(`Despatch ${deleteDespatchTarget.despatch_no} deleted.`);
+      setDeleteDespatchTarget(null);
+      setDeleteDespReason('');
+      await load();
+      await loadDespatches();
+    } catch (err) {
+      if (err && typeof err === 'object' && 'status' in err && (err as { status: number }).status === 409) {
+        setDespConflictBanner(err instanceof Error ? err.message : 'Record changed by another user. Reload to see the latest.');
+      }
+      showToast(err instanceof Error ? err.message : 'Unable to delete despatch.', 'error');
+    }
+  };
+
   if (loading && !data) return <div className="p-8 text-center text-xs text-[var(--mu)]">Loading order...</div>;
   if (!data) return <div className="p-8 text-center text-xs text-[var(--mu)]">Order not found.</div>;
 
@@ -407,11 +553,11 @@ export function OrderViewPage() {
             key={t}
             type="button"
             onClick={() => setTab(t)}
-            className={`px-3 py-2 capitalize border-b-2 -mb-px cursor-pointer ${
+            className={`px-3 py-2 border-b-2 -mb-px cursor-pointer ${
               tab === t ? 'border-[var(--ac)] text-[var(--ink)] font-semibold' : 'border-transparent text-[var(--mu)] hover:text-[var(--ink)]'
             }`}
           >
-            {t}
+            {t === 'capital' ? 'Cost & Capital' : t.charAt(0).toUpperCase() + t.slice(1)}
           </button>
         ))}
       </div>
@@ -736,18 +882,300 @@ export function OrderViewPage() {
       )}
 
       {tab === 'despatches' && (
-        <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-4 text-xs">
-          {data.despatches.length === 0 ? (
-            <p className="text-[var(--mu)] m-0">No despatches recorded. Full despatch workflow is part of Stage 6.</p>
-          ) : (
-            <ul className="divide-y divide-[var(--ln)]">
-              {data.despatches.map((d) => (
-                <li key={d.id} className="py-2 flex justify-between">
-                  <span>{String(d.despatch_date).slice(0, 10)} · Invoice {d.invoice_no || '—'}</span>
-                  <span className="tabular-nums font-semibold">{Number(d.qty)}</span>
-                </li>
-              ))}
-            </ul>
+        <div className="flex flex-col gap-3 text-xs">
+          {despConflictBanner && (
+            <div className="p-2.5 rounded border border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)] flex items-center justify-between gap-2">
+              <span>{despConflictBanner}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditDespatch(null);
+                  setDeleteDespatchTarget(null);
+                  loadDespatches();
+                }}
+                className="px-2 py-1 rounded bg-[var(--sf)] border border-[var(--bad)] font-semibold cursor-pointer"
+              >
+                Reload
+              </button>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[var(--mu)]">
+              Order status: <strong className="text-[var(--ink)]">{order.status}</strong>
+            </div>
+            <div className="flex items-center gap-2">
+              {canEdit('record_despatch') && !['Draft', 'Cancelled', 'Closed'].includes(order.status) && (
+                <button
+                  type="button"
+                  onClick={() => setShowDespatchModal(true)}
+                  className="h-8 px-3 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Truck className="w-3.5 h-3.5" /> Record despatch
+                </button>
+              )}
+              {canEdit('close_order') && order.status === 'Despatched' && (
+                <button
+                  type="button"
+                  onClick={handleCloseOrder}
+                  className="h-8 px-3 rounded border border-[var(--ok)] text-[var(--ok)] hover:bg-[var(--ok-bg)] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" /> Close order
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Batch readiness */}
+          <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-x-auto">
+            <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] font-semibold">Batches</div>
+            <table className="w-full border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                  <th className="px-2.5 py-2">Batch</th>
+                  <th className="px-2.5 py-2">Item</th>
+                  <th className="px-2.5 py-2 text-right">Batch qty</th>
+                  <th className="px-2.5 py-2 text-right">Ready</th>
+                  <th className="px-2.5 py-2 text-right">Despatched</th>
+                  <th className="px-2.5 py-2">Due</th>
+                  <th className="px-2.5 py-2">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {!despCtx || despCtx.batches.length === 0 ? (
+                  <tr><td colSpan={7} className="p-4 text-center text-[var(--mu)]">No batches on this order.</td></tr>
+                ) : despCtx.batches.map((b) => (
+                  <tr key={b.batch_id} className="border-b border-[var(--ln)]/60">
+                    <td className="px-2.5 py-1.5 font-num font-semibold">{b.batch_code}</td>
+                    <td className="px-2.5 py-1.5">{b.item_code} — {b.item_name}</td>
+                    <td className="px-2.5 py-1.5 text-right tabular-nums">{b.batch_qty} {b.uom}</td>
+                    <td className="px-2.5 py-1.5 text-right tabular-nums font-semibold">{b.ready_to_despatch}</td>
+                    <td className="px-2.5 py-1.5 text-right tabular-nums">{b.already_despatched}</td>
+                    <td className="px-2.5 py-1.5 tabular-nums">{b.due_date}</td>
+                    <td className="px-2.5 py-1.5">{b.batch_status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Recorded despatches */}
+          <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-x-auto">
+            <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] font-semibold">
+              Despatches ({despCtx?.despatches.length ?? 0})
+            </div>
+            <table className="w-full border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                  <th className="px-2.5 py-2">Despatch no</th>
+                  <th className="px-2.5 py-2">Date</th>
+                  <th className="px-2.5 py-2">Vehicle</th>
+                  <th className="px-2.5 py-2">Lines &amp; quantities</th>
+                  <th className="px-2.5 py-2">Note</th>
+                  {isAdmin && <th className="px-2.5 py-2 text-right">Actions</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {!despCtx || despCtx.despatches.length === 0 ? (
+                  <tr><td colSpan={isAdmin ? 6 : 5} className="p-5 text-center text-[var(--mu)]">No despatches recorded yet.</td></tr>
+                ) : despCtx.despatches.map((d) => (
+                  <tr key={d.id} className="border-b border-[var(--ln)]/60">
+                    <td className="px-2.5 py-1.5 font-num font-semibold">{d.despatch_no}</td>
+                    <td className="px-2.5 py-1.5 tabular-nums">{d.despatch_date}</td>
+                    <td className="px-2.5 py-1.5">{d.vehicle_no || '—'}</td>
+                    <td className="px-2.5 py-1.5">
+                      {d.lines.map((l) => `${l.batch_code}: ${l.qty} ${l.uom}`).join(', ')}
+                    </td>
+                    <td className="px-2.5 py-1.5 text-[var(--mu)]">{d.note || '—'}</td>
+                    {isAdmin && (
+                      <td className="px-2.5 py-1.5 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditDespatch(d);
+                            setEditDespForm({
+                              despatch_date: d.despatch_date,
+                              vehicle_no: d.vehicle_no || '',
+                              note: d.note || '',
+                              reason: '',
+                              lines: d.lines.map((l) => ({ batch_id: l.batch_id, batch_code: l.batch_code, qty: String(l.qty) })),
+                            });
+                          }}
+                          className="px-2 py-1 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] mr-1 cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDeleteDespatchTarget(d);
+                            setDeleteDespReason('');
+                          }}
+                          className="px-2 py-1 border border-[var(--bad)] text-[var(--bad)] rounded hover:bg-[var(--bad-bg)] inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" /> Delete
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'capital' && (
+        <div className="space-y-3 text-xs">
+          {capitalForbidden ? (
+            <div className="p-6 bg-[var(--sf)] border border-[var(--ln)] rounded-md text-[var(--bad)] font-medium">
+              You do not have access.
+            </div>
+          ) : capitalLoading ? (
+            <div className="p-6 text-center text-[var(--mu)] bg-[var(--sf)] border border-[var(--ln)] rounded-md">Loading capital blocked...</div>
+          ) : capitalData && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
+                  <div className="text-[var(--mu)]">Average capital blocked</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">{formatInrPaise(capitalData.summary.avg_blocked_paise)}</div>
+                </div>
+                <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
+                  <div className="text-[var(--mu)]">Peak capital blocked</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">{formatInrPaise(capitalData.summary.peak_paise)}</div>
+                  {capitalData.summary.peak_date && <div className="text-[11px] text-[var(--mu)]">{capitalData.summary.peak_date}</div>}
+                </div>
+                <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
+                  <div className="text-[var(--mu)]">Capital-days</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">{formatInrPaise(capitalData.summary.capital_days)}</div>
+                </div>
+                <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
+                  <div className="text-[var(--mu)]">Cost of capital</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">{formatInrPaise(capitalData.summary.cost_of_capital_paise)}</div>
+                </div>
+                <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
+                  <div className="text-[var(--mu)]">Days blocked</div>
+                  <div className="text-base font-bold tabular-nums mt-0.5">{capitalData.summary.days_blocked}</div>
+                </div>
+              </div>
+
+              {capitalData.daily.length > 0 && (
+                <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
+                  <div className="font-semibold mb-2">Daily Capital Build-up &amp; Release (RM, Conv, Less despatched)</div>
+                  {(() => {
+                    const rows = capitalData.daily;
+                    const maxP = Math.max(100, ...rows.map((r) => r.rm_paise + r.conv_paise));
+                    const w = 720;
+                    const h = 160;
+                    const padL = 56;
+                    const padB = 22;
+                    const plotW = w - padL - 16;
+                    const plotH = h - padB - 12;
+                    const barW = Math.max(4, Math.min(28, plotW / Math.max(1, rows.length) - 4));
+                    return (
+                      <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-40">
+                        <line x1={padL} y1={12} x2={padL} y2={12 + plotH} stroke="#cbd5e1" />
+                        <line x1={padL} y1={12 + plotH} x2={w - 16} y2={12 + plotH} stroke="#cbd5e1" />
+                        <text x={4} y={20} fontSize="10" fill="#64748b">{formatInrPaise(maxP, { lakhsAbove1L: true })}</text>
+                        <text x={4} y={12 + plotH} fontSize="10" fill="#64748b">₹0</text>
+                        {rows.map((r, i) => {
+                          const x = padL + (i + 0.5) * (plotW / rows.length) - barW / 2;
+                          const rmH = (r.rm_paise / maxP) * plotH;
+                          const convH = (r.conv_paise / maxP) * plotH;
+                          const despH = (r.despatched_paise / maxP) * plotH;
+                          return (
+                            <g key={r.date}>
+                              <rect x={x} y={12 + plotH - rmH} width={barW} height={rmH} fill="#2563eb" />
+                              <rect x={x} y={12 + plotH - rmH - convH} width={barW} height={convH} fill="#f59e0b" />
+                              {despH > 0 && <rect x={x + barW * 0.2} y={12 + plotH - despH} width={barW * 0.6} height={despH} fill="#16a34a" opacity={0.85} />}
+                            </g>
+                          );
+                        })}
+                        <g transform={`translate(${padL}, ${h - 6})`} fontSize="10" fill="#475569">
+                          <rect x="0" y="-8" width="8" height="8" fill="#2563eb" /><text x="11" y="0">RM</text>
+                          <rect x="46" y="-8" width="8" height="8" fill="#f59e0b" /><text x="57" y="0">Conversion</text>
+                          <rect x="130" y="-8" width="8" height="8" fill="#16a34a" /><text x="141" y="0">Less despatched</text>
+                        </g>
+                      </svg>
+                    );
+                  })()}
+                </div>
+              )}
+
+              {/* Binding 9-column table (Sections 8.3.6 & 13.3) */}
+              <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+                <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] flex items-center justify-between">
+                  <span className="font-semibold">Daily Cost &amp; Capital Blocked</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      exportRowsToCsv(
+                        `capital-${order.order_no}.csv`,
+                        [
+                          'Date',
+                          'Material issued (RM)',
+                          'Labour and machine (Conv)',
+                          'Less despatched (Cost x Desp)',
+                          'Capital blocked (V)',
+                          'of which Finished goods waiting',
+                          'of which Work in progress',
+                          'Advance',
+                          'Net capital blocked',
+                        ],
+                        capitalData.daily.map((d) => [
+                          d.date,
+                          (d.rm_paise / 100).toFixed(2),
+                          (d.conv_paise / 100).toFixed(2),
+                          (d.despatched_paise / 100).toFixed(2),
+                          (d.blocked_paise / 100).toFixed(2),
+                          (d.fg_waiting_paise / 100).toFixed(2),
+                          (d.wip_paise / 100).toFixed(2),
+                          (d.advance_paise / 100).toFixed(2),
+                          (d.net_paise / 100).toFixed(2),
+                        ]),
+                      )
+                    }
+                    className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Export CSV
+                  </button>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                        <th className="px-2.5 py-2">Date</th>
+                        <th className="px-2.5 py-2 text-right">Material issued (RM)</th>
+                        <th className="px-2.5 py-2 text-right">Labour and machine (Conv)</th>
+                        <th className="px-2.5 py-2 text-right">Less despatched (Cost × Desp)</th>
+                        <th className="px-2.5 py-2 text-right">Capital blocked (V)</th>
+                        <th className="px-2.5 py-2 text-right">of which Finished goods waiting</th>
+                        <th className="px-2.5 py-2 text-right">of which Work in progress</th>
+                        <th className="px-2.5 py-2 text-right">Advance</th>
+                        <th className="px-2.5 py-2 text-right">Net capital blocked</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {capitalData.daily.length === 0 ? (
+                        <tr><td colSpan={9} className="p-6 text-center text-[var(--mu)]">No material has been issued to this order yet.</td></tr>
+                      ) : capitalData.daily.map((d) => (
+                        <tr key={d.date} className="border-b border-[var(--ln)]/60">
+                          <td className="px-2.5 py-1.5 tabular-nums">{d.date}</td>
+                          <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(d.rm_paise)}</td>
+                          <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(d.conv_paise)}</td>
+                          <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(d.despatched_paise)}</td>
+                          <td className="px-2.5 py-1.5 text-right tabular-nums font-semibold">{formatInrPaise(d.blocked_paise)}</td>
+                          <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(d.fg_waiting_paise)}</td>
+                          <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(d.wip_paise)}</td>
+                          <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(d.advance_paise)}</td>
+                          <td className="px-2.5 py-1.5 text-right tabular-nums font-semibold">{formatInrPaise(d.net_paise)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -864,6 +1292,83 @@ export function OrderViewPage() {
             <button type="button" onClick={handleMergeBatches} className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Merge</button>
           </div>
         </div>
+      </Drawer>
+      <DespatchModal
+        open={showDespatchModal}
+        orderNo={order.order_no}
+        batches={despCtx?.batches || []}
+        onClose={() => setShowDespatchModal(false)}
+        onSaved={() => {
+          load();
+          loadDespatches();
+        }}
+      />
+
+      {/* Admin Edit Despatch Drawer */}
+      <Drawer open={Boolean(editDespatch && editDespForm)} title={editDespatch ? `Edit ${editDespatch.despatch_no}` : 'Edit despatch'} widthClass="max-w-md" onClose={() => { setEditDespatch(null); setEditDespForm(null); }}>
+        {editDespatch && editDespForm && (
+          <form onSubmit={handleSaveEditDespatch} className="flex flex-col gap-3 text-xs">
+            <label className="flex flex-col gap-1">
+              <span>Despatch date</span>
+              <input type="date" required value={editDespForm.despatch_date} onChange={(e) => setEditDespForm((f) => f ? { ...f, despatch_date: e.target.value } : f)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span>Vehicle no</span>
+              <input type="text" maxLength={40} value={editDespForm.vehicle_no} onChange={(e) => setEditDespForm((f) => f ? { ...f, vehicle_no: e.target.value } : f)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span>Note</span>
+              <input type="text" maxLength={300} value={editDespForm.note} onChange={(e) => setEditDespForm((f) => f ? { ...f, note: e.target.value } : f)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <div className="space-y-1.5">
+              <div className="font-semibold">Batch quantities</div>
+              {editDespForm.lines.map((l, idx) => (
+                <div key={l.batch_id} className="flex items-center justify-between gap-2">
+                  <span className="font-num">{l.batch_code}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step="0.001"
+                    value={l.qty}
+                    onChange={(e) =>
+                      setEditDespForm((f) =>
+                        f
+                          ? { ...f, lines: f.lines.map((x, i) => (i === idx ? { ...x, qty: e.target.value } : x)) }
+                          : f,
+                      )
+                    }
+                    className="h-8 w-28 px-2 border border-[var(--ln)] rounded bg-[var(--sf)] text-right tabular-nums"
+                  />
+                </div>
+              ))}
+            </div>
+            <label className="flex flex-col gap-1">
+              <span>Reason for edit (required, min 3 chars)</span>
+              <input type="text" required minLength={3} maxLength={200} value={editDespForm.reason} onChange={(e) => setEditDespForm((f) => f ? { ...f, reason: e.target.value } : f)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => { setEditDespatch(null); setEditDespForm(null); }} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+              <button type="submit" className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Save</button>
+            </div>
+          </form>
+        )}
+      </Drawer>
+
+      {/* Admin Delete Despatch Drawer */}
+      <Drawer open={Boolean(deleteDespatchTarget)} title={deleteDespatchTarget ? `Delete ${deleteDespatchTarget.despatch_no}` : 'Delete despatch'} widthClass="max-w-sm" onClose={() => setDeleteDespatchTarget(null)}>
+        {deleteDespatchTarget && (
+          <form onSubmit={handleConfirmDeleteDespatch} className="flex flex-col gap-3 text-xs">
+            <p className="m-0 text-[var(--mu)]">Deleting this despatch reverses its quantities on the order batches. Enter a mandatory reason.</p>
+            <label className="flex flex-col gap-1">
+              <span>Reason (required, min 3 chars)</span>
+              <input type="text" required minLength={3} maxLength={200} value={deleteDespReason} onChange={(e) => setDeleteDespReason(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+            </label>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setDeleteDespatchTarget(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+              <button type="submit" className="px-3 py-1.5 rounded bg-[var(--bad)] text-white font-semibold cursor-pointer">Delete despatch</button>
+            </div>
+          </form>
+        )}
       </Drawer>
     </div>
   );

@@ -1,6 +1,6 @@
 # Production Planner — Implementation Progress
 
-**Current Stage:** Stage 5 — Materials, People & Constraint Control (Complete; Stages 1–4 accepted/complete; Stage 6 NOT started)
+**Current Stage:** Stage 6 — Shop Floor & Money (Complete; Stages 1–5 accepted/complete; Stage 7 NOT started)
 
 ---
 
@@ -12,9 +12,9 @@
 | 2. Engine | Pure TS scheduling engine, working calendar math, overlap/SS_FF links, setup families, crew pools, splits, DBR & backward placement, determinism, heuristic + local search | **Accepted (carry-over `R21b` completed & Section 24.8 corrected)** |
 | 3. Orders and planning documents | Sales orders (Regular & Custom), order numbering, order import, routing editor & stage-wise BOM, Plan batches (`R15`), Confirm/Release/Hold/Resume/Cancel, pending flags, A21/A22 hold jobs | **Accepted** |
 | 4. Planning screens | Machine View, Order View, Schedule Board, Planning Workspace, What-If Scenarios, Saved Views | **Accepted (CI green)** |
-| 5. Materials, people and constraint control | Material Check (`R8`), Store Issue Queue, Purchase Follow-up, People (skills, pools, shifts, leave, Named mode `R7`, waiting share `T70`), Constraint & Buffer dashboard (`26`), Campaigns (`25.4`), Alerts (`18`) | **Complete (local unit tests pass; DB suites run in GitHub Actions; Stage 6 not started)** |
-| 6. Shop floor and money | Operator My Tasks (EN/HI/BN), Supervisor board, Despatch, Costing & Cash Flow, Finance Close | Not started |
-| 7. Intelligence, hardening and go-live | KPIs, OTIF, Schedule Adherence, Reports, Security & Performance hardening, Cut-over go-live | Not started |
+| 5. Materials, people and constraint control | Material Check (`R8`), Store Issue Queue, Purchase Follow-up, People (skills, pools, shifts, leave, Named mode `R7`, waiting share `T70`), Constraint & Buffer dashboard (`26`), Campaigns (`25.4`), Alerts (`18`) | **Accepted (CI green)** |
+| 6. Shop floor and money | Operator My Tasks (EN/HI/BN at 360px), Issue queue & PR receipts edit, Despatch & Close order, Order Cost & Capital (`T16`), Dashboard & Metrics (`13`, `T21–T26`), Shift/Day plan CSV/PDF exports | **Complete (128 pure/contract tests pass; DB suites run in GitHub Actions; Stage 7 not started)** |
+| 7. Intelligence, hardening and go-live | Ask panel, Security & Performance hardening, Cut-over go-live | Not started |
 
 ---
 
@@ -298,4 +298,29 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
 - **Full test command (`npx tsx --test --test-concurrency=1` across all 7 test files):** **110 passed, 0 failed, 0 individual tests skipped** across 29 suites.
   - **Important:** The PostgreSQL integration suites (`stage1.db.test.ts`, `stage3.orders.test.ts` DB suite, `stage4.planning.test.ts` DB suite, `stage5.control.test.ts` DB suite, and `api.smoke.db.test.ts`) were **SKIPPED locally** because `TEST_DATABASE_URL` is not configured in this container. Full DB execution with zero skips is enforced in GitHub Actions (`REQUIRE_DB_TESTS: "1"`).
 - **`compile_applet` (`vite build`) & `lint_applet` (`tsc --noEmit`):** Both succeeded with 0 errors after the final test cast fix.
-- **Stage 6:** NOT started.
+- **Stage 6:** Accepted into implementation below; Stage 7 NOT started.
+
+---
+
+## Stage 6 — Shop Floor & Money
+
+### Modules & Screens (Zero Seed Data)
+- **Migration:** `/src/server/db/migrations/006_stage6_floor_money.sql` — adds `despatches.version`, `despatch_number_counters` (`DSP-YYYY-NNNN`), `progress_logs.pause_reason` / `batch_id`, `floor_problem_reports` (`A15` + breakdown link), and `capital_daily` daily snapshot table.
+- **Single Source of Truth Math & i18n:**
+  - `/src/shared/metrics.ts` — shared pure Section 13 (`computeOrderOtd` `T21`, `aggregateOtdMetrics` & `computeOpenOrderAgeing` `T22`, `computeOrderCapitalBlocked` `T23`, `computePortfolioCapitalBlocked` `T24`, `computeOnTimeDelivery` `T25`, `computeMachineOee` & `getOeeHintIfDiffers` `T26`), Section 26.9 (`computeConstraintBatchThroughput`), and Section 10.6 (`deriveDespatchStatuses` `T40`).
+  - `/src/shared/floorI18n.ts` — `en`/`hi`/`bn` dictionaries (`T84`), key-level English fallback, API error code translation (`F.16`).
+- **Backend & PDF/Routes:**
+  - `/src/server/pdf.ts` — pure TypeScript PDF 1.4 generator for portrait Shift Plans, landscape Day Plans, and filtered Metrics reports.
+  - `/src/server/stage6/service.ts` — operator execution (`start`, `pause`, `resume`, `progress`, partial vs full `complete` `T14`, `problem` raising `A15` + optional Breakdown downtime), despatch create/edit/delete w/ `If-Match` optimistic locking and mandatory Admin reason (`T15`), daily capital snapshot & `recompute-history` worker job, Dashboard (`13.1`) & Metrics (`13.2`–`13.6`, `26.9`).
+  - `/src/server/routes/floor.ts`, `/src/server/routes/despatches.ts`, `/src/server/routes/metrics.ts` (mounted in `/src/server/app.ts`), plus `PATCH /api/materials/receipts/:id` (`T39`), `day-plan` & `shift-plan` CSV/PDF/Email endpoints (`27.4`, `27.5`), and `POST /api/settings/recompute-history`.
+- **UI Screens:**
+  - `/src/pages/FloorPage.tsx` (`/floor`, `360px` mobile width, `>= 48px` buttons, `en`/`hi`/`bn` header switcher, offline Retry banner).
+  - `/src/components/DespatchModal.tsx`, `/src/pages/OrdersPage.tsx` (Due for despatch & Health query support), `/src/pages/OrderViewPage.tsx` (Despatches tab w/ Admin Edit/Delete & Close order + `Cost & Capital` tab w/ strict `T16` access check).
+  - `/src/pages/DashboardPage.tsx` (`/`), `/src/pages/MetricsPage.tsx` (`/metrics` with 7 tabs, filters, Compare toggle, interactive SVG charts, Canvas PNG download, CSV & PDF exports).
+  - `/src/pages/ScheduleBoardPage.tsx` (Day Drawer, Shift Plan `AUTO`/Prev/Next navigation, Portrait PDF, Email confirm, CSV exports), `/src/pages/MaterialsPage.tsx` (Edit expected receipt `T39`), `/src/pages/AdminPages.tsx` (Operator language selector & Recompute history job button).
+- **Tests & CI:** Added `/tests/stage6.floor_money.test.ts` (14 unit/contract/overlap/RBAC tests + DB integration suite for `T13–T16`, `T39`, `T45`, daily capital); updated `/tests/api.smoke.db.test.ts`, `/tests/helpers/cleanTestDb.ts`, `/package.json`, and `/.github/workflows/stage1-ci.yml`.
+
+### Exact Verification Results (Local)
+- **Full test command (`npx tsx --test --test-concurrency=1` across all 8 test files):** **128 passed, 0 failed, 0 individual tests skipped** across 33 suites (DB suites in `stage1.db`, `stage3.orders`, `stage4.planning`, `stage5.control`, `stage6.floor_money`, and `api.smoke.db` skip locally when `TEST_DATABASE_URL` is unset and are mandatory in GitHub Actions via `REQUIRE_DB_TESTS: "1"`).
+- **`npm run lint` (`tsc --noEmit`) & `npm run build` (`vite build`):** Both succeeded with 0 errors.
+- **Stage 7:** NOT started.

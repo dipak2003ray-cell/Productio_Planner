@@ -5,6 +5,8 @@ import { requireAuth, requireCapability, requireCsrf } from '../auth/middleware.
 import { writeAuditLog } from '../audit.js';
 import { ROLES, SETTINGS_DEFINITIONS } from '../../shared/constants.js';
 import { generateOpaqueToken, hashPassword, hashToken } from '../auth/password.js';
+import { enqueuePlanningJob } from '../planning/queue.js';
+import { toIstDateOnly } from '../../shared/orders.js';
 
 export const adminRouter = Router();
 const guard = [requireAuth, requireCsrf] as const;
@@ -193,6 +195,43 @@ adminRouter.put('/settings', ...guard, requireCapability('settings_users', 'edit
     });
 
     res.json({ ok: true, updated: updates.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/settings/recompute-history', ...guard, requireCapability('settings_users', 'edit'), async (req, res, next) => {
+  try {
+    const today = toIstDateOnly(new Date());
+    const defaultFrom = toIstDateOnly(new Date(Date.now() - 90 * 86_400_000));
+    const fromDate = typeof req.body?.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.from)
+      ? req.body.from
+      : defaultFrom;
+    const toDate = typeof req.body?.to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.to)
+      ? req.body.to
+      : today;
+    if (fromDate > toDate) {
+      res.status(422).json({ error: { code: 'validation_error', message: 'From date cannot be after To date.' } });
+      return;
+    }
+    const queued = await enqueuePlanningJob({
+      jobType: 'recompute_history',
+      scenarioId: 'global',
+      userId: req.user!.id,
+      payload: {
+        fromDate,
+        toDate,
+        includeToday: Boolean(req.body?.include_today),
+      },
+    });
+    await writeAuditLog({
+      userId: req.user!.id,
+      entity: 'capital_daily',
+      entityId: queued.job_id,
+      action: 'Update',
+      after: { fromDate, toDate, job_id: queued.job_id },
+    });
+    res.status(202).json(queued);
   } catch (err) {
     next(err);
   }

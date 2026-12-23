@@ -27,6 +27,8 @@ import { MaterialsPage } from './pages/MaterialsPage';
 import { PeoplePage } from './pages/PeoplePage';
 import { ConstraintPage } from './pages/ConstraintPage';
 import { CampaignsPage } from './pages/CampaignsPage';
+import { FloorPage } from './pages/FloorPage';
+import { MetricsPage } from './pages/MetricsPage';
 import type { Capability } from './shared/rbac';
 
 function Guarded({ cap, children }: { cap: Capability; children: React.ReactNode }) {
@@ -57,10 +59,14 @@ export function App() {
     return <LoginPage />;
   }
 
+  const homeElement = user.role === 'Operator' ? <Navigate to="/floor" replace /> : <DashboardPage />;
+
   return (
     <AppShell>
       <Routes>
-        <Route path="/" element={<DashboardPage />} />
+        <Route path="/" element={homeElement} />
+        <Route path="/floor" element={<Guarded cap="operator_floor"><FloorPage /></Guarded>} />
+        <Route path="/metrics" element={<Guarded cap="metrics"><MetricsPage /></Guarded>} />
         <Route path="/planning" element={<Guarded cap="planning_workspace"><PlanningWorkspacePage /></Guarded>} />
         <Route path="/schedule" element={<Guarded cap="schedule_board"><ScheduleBoardPage /></Guarded>} />
         <Route path="/machines" element={<Guarded cap="machine_view"><MachineViewPage /></Guarded>} />
@@ -88,7 +94,7 @@ export function App() {
         <Route path="/admin/users" element={<Guarded cap="settings_users"><UsersPage /></Guarded>} />
         <Route path="/settings" element={<Guarded cap="settings_users"><SettingsPage /></Guarded>} />
         <Route path="/audit" element={<Guarded cap="audit_log"><AuditPage /></Guarded>} />
-        <Route path="*" element={<Navigate to="/" replace />} />
+        <Route path="*" element={<Navigate to={user.role === 'Operator' ? '/floor' : '/'} replace />} />
       </Routes>
     </AppShell>
   );

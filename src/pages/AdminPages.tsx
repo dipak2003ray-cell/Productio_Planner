@@ -243,6 +243,18 @@ export function UsersPage() {
             </div>
           </div>
           <label className="flex flex-col gap-1">
+            <span>Operator screen language</span>
+            <select
+              value={form.operator_language}
+              onChange={(e) => setForm((f) => ({ ...f, operator_language: e.target.value as 'en' | 'hi' | 'bn' }))}
+              className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
+            >
+              <option value="en">English (en)</option>
+              <option value="hi">Hindi (hi)</option>
+              <option value="bn">Bengali (bn)</option>
+            </select>
+          </label>
+          <label className="flex flex-col gap-1">
             <span>{editing ? 'Reset password (optional, min 10 chars)' : 'Initial password (min 10 chars)'}</span>
             <input type="password" minLength={form.password ? 10 : undefined} value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
           </label>
@@ -277,6 +289,10 @@ export function SettingsPage() {
   const [draft, setDraft] = useState<Record<string, unknown>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [recomputeFrom, setRecomputeFrom] = useState('');
+  const [recomputeTo, setRecomputeTo] = useState('');
+  const [recomputeBusy, setRecomputeBusy] = useState(false);
+  const [recomputeMsg, setRecomputeMsg] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -305,6 +321,44 @@ export function SettingsPage() {
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save settings.');
+    }
+  };
+
+  const handleRecomputeHistory = async () => {
+    setRecomputeBusy(true);
+    setRecomputeMsg('Starting recompute job...');
+    try {
+      const res = await apiFetch<{ job_id: string }>('/api/settings/recompute-history', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(recomputeFrom ? { from: recomputeFrom } : {}),
+          ...(recomputeTo ? { to: recomputeTo } : {}),
+        }),
+      });
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 400));
+        const job = await apiFetch<{ status: string; progress_text?: string | null; error_message?: string | null }>(
+          `/api/jobs/${encodeURIComponent(res.job_id)}`,
+        );
+        if (job.status === 'succeeded') {
+          setRecomputeMsg(job.progress_text || 'Capital history recomputed.');
+          showToast('Capital history recomputed.');
+          return;
+        }
+        if (job.status === 'failed' || job.status === 'cancelled') {
+          setRecomputeMsg(job.error_message || 'Recompute failed.');
+          showToast(job.error_message || 'Recompute failed.', 'error');
+          return;
+        }
+        if (job.progress_text) setRecomputeMsg(job.progress_text);
+      }
+      setRecomputeMsg('Job still running in background.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Recompute failed.';
+      setRecomputeMsg(msg);
+      showToast(msg, 'error');
+    } finally {
+      setRecomputeBusy(false);
     }
   };
 
@@ -370,6 +424,32 @@ export function SettingsPage() {
           </div>
         ))
       )}
+
+      {/* Capital history recompute (13.3 / F.14) */}
+      <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+        <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] text-xs font-semibold">
+          Capital history
+        </div>
+        <div className="p-3 flex flex-wrap items-end gap-3 text-xs">
+          <label className="flex flex-col gap-1">
+            <span className="text-[var(--mu)]">From date (optional)</span>
+            <input type="date" value={recomputeFrom} onChange={(e) => setRecomputeFrom(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-[var(--mu)]">To date (optional)</span>
+            <input type="date" value={recomputeTo} onChange={(e) => setRecomputeTo(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
+          </label>
+          <button
+            type="button"
+            disabled={recomputeBusy}
+            onClick={handleRecomputeHistory}
+            className="h-8 px-3 rounded border border-[var(--ln)] bg-[var(--sf)] hover:bg-[var(--muted-bg)] font-semibold cursor-pointer disabled:opacity-50"
+          >
+            {recomputeBusy ? 'Recomputing...' : 'Recompute history'}
+          </button>
+          {recomputeMsg && <span className="text-[var(--mu)]">{recomputeMsg}</span>}
+        </div>
+      </div>
     </div>
   );
 }

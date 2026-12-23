@@ -37,6 +37,7 @@ interface AuthContextValue {
   canView: (cap: Capability) => boolean;
   canEdit: (cap: Capability) => boolean;
   setMenuCollapsed: (collapsed: boolean) => Promise<void>;
+  setOperatorLanguage: (lang: 'en' | 'hi' | 'bn') => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -157,6 +158,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const setOperatorLanguage = useCallback(async (lang: 'en' | 'hi' | 'bn') => {
+    setUser((prev) => (prev ? { ...prev, operator_language: lang } : prev));
+    await apiFetch('/api/me/language', {
+      method: 'PUT',
+      body: JSON.stringify({ language: lang }),
+    });
+  }, []);
+
   return (
     <AuthContext.Provider
       value={{
@@ -173,6 +182,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         canView,
         canEdit,
         setMenuCollapsed,
+        setOperatorLanguage,
       }}
     >
       {children}

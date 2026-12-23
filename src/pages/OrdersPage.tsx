@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { Plus, Upload, Download, Flag, PauseCircle, PlayCircle, CheckCircle2, Send, Trash2 } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Plus, Upload, Download, Flag, PauseCircle, PlayCircle, CheckCircle2, Send, Trash2, Truck } from 'lucide-react';
 import { apiFetch, formatPaiseToInr } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { formatIstShortDate } from '../shared/orders';
 import { FlagsDrawer, HoldOrderModal, OrderImportModal } from '../components/OrderModals';
+import { DespatchModal } from '../components/DespatchModal';
 import { Drawer } from '../components/Drawer';
+import type { DueForDespatchBatchRow } from '../shared/apiTypes';
 
 interface OrderRow {
   id: string;
@@ -51,13 +53,26 @@ const ALL_STATUSES = [
 
 export function OrdersPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { canEdit, showToast } = useAuth();
   const editable = canEdit('orders_edit');
   const canConfirm = canEdit('order_confirm');
   const canControl = canEdit('order_control');
   const canHold = canEdit('hold_resume');
+  const canDespatch = canEdit('record_despatch');
+
+  const viewMode: 'list' | 'due' = searchParams.get('tab') === 'due' ? 'due' : 'list';
+  const setViewMode = (mode: 'list' | 'due') => {
+    const next = new URLSearchParams(searchParams);
+    if (mode === 'due') next.set('tab', 'due');
+    else next.delete('tab');
+    setSearchParams(next, { replace: true });
+  };
 
   const [orders, setOrders] = useState<OrderRow[]>([]);
+  const [dueBatches, setDueBatches] = useState<DueForDespatchBatchRow[]>([]);
+  const [dueLoading, setDueLoading] = useState(false);
+  const [despatchModalTarget, setDespatchModalTarget] = useState<{ orderNo: string; batches: DueForDespatchBatchRow[] } | null>(null);
   const [defaultKeepSlots, setDefaultKeepSlots] = useState(false);
   const [customers, setCustomers] = useState<FilterOption[]>([]);
   const [divisions, setDivisions] = useState<FilterOption[]>([]);
@@ -68,7 +83,7 @@ export function OrdersPage() {
   const [customerFilter, setCustomerFilter] = useState('');
   const [divisionFilter, setDivisionFilter] = useState('');
   const [priorityFilter, setPriorityFilter] = useState('');
-  const [healthFilter, setHealthFilter] = useState('');
+  const [healthFilter, setHealthFilter] = useState(() => searchParams.get('health') || '');
   const [orderFrom, setOrderFrom] = useState('');
   const [orderTo, setOrderTo] = useState('');
   const [dueFrom, setDueFrom] = useState('');
@@ -125,10 +140,33 @@ export function OrdersPage() {
       .finally(() => setLoading(false));
   };
 
+  const loadDue = () => {
+    setDueLoading(true);
+    apiFetch<{ items: DueForDespatchBatchRow[] }>('/api/despatches/due')
+      .then((res) => setDueBatches(res.items || []))
+      .catch((err) => showToast(err instanceof Error ? err.message : 'Failed to load due for despatch.', 'error'))
+      .finally(() => setDueLoading(false));
+  };
+
   useEffect(() => {
+    if (viewMode === 'due') {
+      loadDue();
+      return;
+    }
     const t = window.setTimeout(load, 150);
     return () => window.clearTimeout(t);
-  }, [search, statusFilters, customerFilter, divisionFilter, priorityFilter, healthFilter, orderFrom, orderTo, dueFrom, dueTo, typeFilter, pendingFilter]);
+  }, [viewMode, search, statusFilters, customerFilter, divisionFilter, priorityFilter, healthFilter, orderFrom, orderTo, dueFrom, dueTo, typeFilter, pendingFilter]);
+
+  const openDespatchModal = async (orderNo: string) => {
+    try {
+      const ctx = await apiFetch<{ batches: DueForDespatchBatchRow[] }>(
+        `/api/orders/${encodeURIComponent(orderNo)}/despatches`,
+      );
+      setDespatchModalTarget({ orderNo, batches: ctx.batches || [] });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to load batches for despatch.', 'error');
+    }
+  };
 
   const toggleAll = (checked: boolean) => {
     setSelected(checked ? new Set(orders.map((o) => o.order_no)) : new Set());
@@ -267,6 +305,83 @@ export function OrdersPage() {
         </div>
       </div>
 
+      {/* View tabs */}
+      <div className="flex items-center gap-1 border-b border-[var(--ln)] text-xs">
+        <button
+          type="button"
+          onClick={() => setViewMode('list')}
+          className={`px-3 py-2 border-b-2 -mb-px cursor-pointer ${
+            viewMode === 'list' ? 'border-[var(--ac)] text-[var(--ink)] font-semibold' : 'border-transparent text-[var(--mu)] hover:text-[var(--ink)]'
+          }`}
+        >
+          Orders list
+        </button>
+        <button
+          type="button"
+          onClick={() => setViewMode('due')}
+          className={`px-3 py-2 border-b-2 -mb-px cursor-pointer ${
+            viewMode === 'due' ? 'border-[var(--ac)] text-[var(--ink)] font-semibold' : 'border-transparent text-[var(--mu)] hover:text-[var(--ink)]'
+          }`}
+        >
+          Due for despatch
+        </button>
+      </div>
+
+      {viewMode === 'due' ? (
+        <div className="bg-[var(--sf)] border border-[var(--ln)] rounded overflow-x-auto">
+          <table className="w-full text-xs border-collapse">
+            <thead>
+              <tr className="bg-[var(--sf-2)] border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                <th className="px-2.5 py-2">Order no</th>
+                <th className="px-2.5 py-2">Customer</th>
+                <th className="px-2.5 py-2">Item</th>
+                <th className="px-2.5 py-2">Batch</th>
+                <th className="px-2.5 py-2 text-right">Qty ready</th>
+                <th className="px-2.5 py-2 text-right">Qty despatched</th>
+                <th className="px-2.5 py-2">Planned despatch</th>
+                <th className="px-2.5 py-2">Due date</th>
+                <th className="px-2.5 py-2 text-right">Days waiting</th>
+                <th className="px-2.5 py-2 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {dueLoading ? (
+                <tr><td colSpan={10} className="px-4 py-8 text-center text-[var(--mu)]">Loading batches due for despatch...</td></tr>
+              ) : dueBatches.length === 0 ? (
+                <tr><td colSpan={10} className="px-4 py-8 text-center text-[var(--mu)]">No batches due or ready for despatch.</td></tr>
+              ) : dueBatches.map((b) => (
+                <tr key={b.batch_id} className="border-b border-[var(--ln)]/70 hover:bg-[var(--sf-2)]">
+                  <td className="px-2.5 py-2 font-num font-semibold">
+                    <Link to={`/orders/${encodeURIComponent(b.order_no)}?tab=despatches`} className="text-[var(--ac)] hover:underline">
+                      {b.order_no}
+                    </Link>
+                  </td>
+                  <td className="px-2.5 py-2">{b.customer_name}</td>
+                  <td className="px-2.5 py-2">{b.item_code} — {b.item_name}</td>
+                  <td className="px-2.5 py-2 font-num">{b.batch_code}</td>
+                  <td className="px-2.5 py-2 text-right tabular-nums font-semibold">{b.ready_to_despatch} {b.uom}</td>
+                  <td className="px-2.5 py-2 text-right tabular-nums">{b.already_despatched} {b.uom}</td>
+                  <td className="px-2.5 py-2 tabular-nums">{b.planned_despatch}</td>
+                  <td className="px-2.5 py-2 tabular-nums">{b.due_date}</td>
+                  <td className="px-2.5 py-2 text-right tabular-nums">{b.days_waiting ?? '—'}</td>
+                  <td className="px-2.5 py-2 text-right">
+                    {canDespatch && (
+                      <button
+                        type="button"
+                        onClick={() => openDespatchModal(b.order_no)}
+                        className="px-2.5 py-1 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Truck className="w-3.5 h-3.5" /> Record despatch
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <>
       {/* Filters */}
       <div className="flex flex-wrap items-end gap-2 p-2.5 bg-[var(--sf)] border border-[var(--ln)] rounded text-xs">
         <label className="flex flex-col gap-0.5">
@@ -660,6 +775,18 @@ export function OrdersPage() {
         onClose={() => setBulkHoldOpen(false)}
         onSaved={load}
         onSubmitOverride={(payload) => runBulk('hold', undefined, payload)}
+      />
+        </>
+      )}
+      <DespatchModal
+        open={Boolean(despatchModalTarget)}
+        orderNo={despatchModalTarget?.orderNo || ''}
+        batches={despatchModalTarget?.batches || []}
+        onClose={() => setDespatchModalTarget(null)}
+        onSaved={() => {
+          loadDue();
+          load();
+        }}
       />
     </div>
   );

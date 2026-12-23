@@ -418,3 +418,147 @@ export interface AlertsListResponse {
   items: AlertItem[];
   counts: { open: number; critical: number; acknowledged: number; warning: number; info: number };
 }
+
+// ---------- Stage 6: Shop Floor (Section 16.2, 23.5, F.6) ----------
+export interface FloorJobCard {
+  operation_id: string;
+  order_no: string;
+  customer_name: string;
+  item_code: string;
+  item_name: string;
+  uom: string;
+  batch_id: string;
+  batch_code: string;
+  batch_qty: number;
+  step_code: string;
+  operation_name: string;
+  machine_id: string | null;
+  machine_code: string | null;
+  machine_name: string | null;
+  status: string;
+  planned_start: string | null;
+  planned_end: string | null;
+  actual_start: string | null;
+  actual_end: string | null;
+  input_qty: number;
+  output_qty: number;
+  qty_done: number;
+  qty_scrap: number;
+  operators_needed: number;
+  co_workers: Array<{ id: string; name: string }>;
+  material_state: 'ready' | 'waiting' | 'expected';
+  material_expected_date: string | null;
+  available_input: number;
+  can_start: boolean;
+  blocked_code: string | null;
+  blocked_reason: string | null;
+  blocked_params: Record<string, string | number> | null;
+  updated_at: string;
+}
+
+export interface FloorMyJobsResponse {
+  employee: { id: string; name: string } | null;
+  today: string;
+  range: 'today' | 'next_shift';
+  items: FloorJobCard[];
+}
+
+export interface FloorProblemRequest {
+  type:
+    | 'Machine breakdown'
+    | 'Material missing'
+    | 'Quality issue'
+    | 'Need help'
+    | 'Material problem'
+    | 'Tool problem'
+    | 'Quality problem'
+    | 'Other';
+  note?: string;
+  machine_stopped?: boolean;
+}
+
+// ---------- Stage 6: Despatch (Section 10.5, 10.6, F.11) ----------
+export interface DueForDespatchBatchRow {
+  order_id: string;
+  order_no: string;
+  order_status: string;
+  order_line_id: string;
+  line_no: number;
+  customer_name: string;
+  item_id: string;
+  item_code: string;
+  item_name: string;
+  uom: string;
+  batch_id: string;
+  batch_no: number;
+  batch_code: string;
+  due_date: string;
+  planned_despatch: string;
+  batch_qty: number;
+  already_despatched: number;
+  ready_to_despatch: number;
+  batch_status: string;
+  days_waiting?: number | null;
+}
+
+export interface DespatchLineDto {
+  id?: string;
+  order_line_id: string;
+  batch_id: string;
+  batch_code: string;
+  item_code: string;
+  item_name: string;
+  uom: string;
+  qty: number;
+}
+
+export interface DespatchRecordDto {
+  id: string;
+  despatch_no: string;
+  order_id: string;
+  order_no: string;
+  despatch_date: string;
+  vehicle_no: string | null;
+  note: string | null;
+  version: number;
+  lines: DespatchLineDto[];
+}
+
+export interface CreateDespatchRequest {
+  despatch_date: string;
+  vehicle_no?: string;
+  note?: string;
+  lines: Array<{ batch_id: string; qty: number }>;
+}
+
+// ---------- Stage 6: Dashboard & Metrics (Section 13 & 26.9, F.12) ----------
+export interface DashboardResponse {
+  period: string;
+  from: string;
+  to: string;
+  is_empty_plant: boolean;
+  tiles: {
+    open_orders: number;
+    late_orders: number;
+    at_risk_orders: number;
+    material_short_jobs: number;
+    machine_load_7d_pct: number;
+    avg_otd_days: number | null;
+    avg_capital_blocked_paise: number | null;
+    on_time_pct: number | null;
+  };
+  late_list: Array<{
+    order_no: string;
+    customer_name: string;
+    due_date: string;
+    predicted_finish: string | null;
+    reason: string;
+    health: string;
+  }>;
+  machine_load: Array<{ machine_id: string; code: string; name: string; load_pct: number }>;
+  shortages: MaterialShortageRow[];
+  despatch_due: DueForDespatchBatchRow[];
+  people: { on_leave_today: number; operations_without_operators_3d: number };
+  alerts: AlertItem[];
+}
+

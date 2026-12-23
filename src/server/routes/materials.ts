@@ -797,6 +797,140 @@ materialsRouter.post('/materials/import/commit', requireCapability('stock_adjust
 });
 
 // ============================================================
+// 11.2 Edit expected purchase receipt (Section 11.2 & Appendix F)
+// ============================================================
+const updateReceiptSchema = z.object({
+  qty: z.number().positive().optional(),
+  expected_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  supplier: z.string().trim().min(1).max(100).optional(),
+  po_no: z.string().trim().min(1).max(30).optional(),
+  status: z.enum(['Open', 'Received', 'Cancelled']).optional(),
+});
+
+materialsRouter.patch('/materials/receipts/:id', requireCapability('purchase_process', 'edit'), async (req, res, next) => {
+  try {
+    const parsed = updateReceiptSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({ error: { code: 'validation_error', message: parsed.error.issues[0]?.message || 'Invalid receipt update.' } });
+      return;
+    }
+    const updated = await withTransaction(async (client) => {
+      const prevRes = await client.query<{
+        id: string; item_id: string; po_no: string; supplier: string; qty: string; expected_date: Date | string; status: string;
+      }>(
+        `SELECT id, item_id, po_no, supplier, qty, expected_date, status
+           FROM purchase_receipts_expected WHERE id = $1 AND is_active = true FOR UPDATE`,
+        [req.params.id],
+      );
+      const prev = prevRes.rows[0];
+      if (!prev) throw new HttpError(404, 'not_found', 'Expected receipt not found.');
+
+      const nextQty = parsed.data.qty ?? Number(prev.qty);
+      const nextDate = parsed.data.expected_date ?? (typeof prev.expected_date === 'string' ? prev.expected_date.slice(0, 10) : toIstDateOnly(prev.expected_date));
+      const nextSupplier = parsed.data.supplier ?? prev.supplier;
+      const nextPo = parsed.data.po_no ?? prev.po_no;
+      const nextStatus = parsed.data.status ?? prev.status;
+
+      const upd = await client.query(
+        `UPDATE purchase_receipts_expected
+            SET qty = $2, expected_date = $3::date, supplier = $4, po_no = $5, status = $6,
+                updated_at = now(), updated_by = $7
+          WHERE id = $1
+          RETURNING id, item_id, po_no, supplier, qty, expected_date, status`,
+        [prev.id, nextQty, nextDate, nextSupplier, nextPo, nextStatus, req.user!.id],
+      );
+
+      // Sync linked purchase request if one points to this expected receipt
+      await client.query(
+        `UPDATE purchase_requests
+            SET po_no = $2, supplier = $3, ordered_qty = $4, expected_date = $5::date,
+                updated_at = now(), updated_by = $6
+          WHERE expected_receipt_id = $1 AND is_active = true`,
+        [prev.id, nextPo, nextSupplier, nextQty, nextDate, req.user!.id],
+      );
+
+      await refreshTimePhasedMaterials(client, new Date(), true);
+      await writeAuditLog(
+        {
+          userId: req.user!.id,
+          entity: 'purchase_receipt',
+          entityId: prev.id,
+          action: 'Update',
+          before: { po_no: prev.po_no, qty: Number(prev.qty), expected_date: prev.expected_date, status: prev.status },
+          after: { po_no: nextPo, qty: nextQty, expected_date: nextDate, status: nextStatus },
+        },
+        client,
+      );
+      return upd.rows[0];
+    });
+    res.json({
+      item: {
+        ...updated,
+        qty: Number(updated.qty),
+        expected_date: typeof updated.expected_date === 'string' ? updated.expected_date.slice(0, 10) : toIstDateOnly(updated.expected_date),
+      },
+    });
+  } catch (err) {
+    sendErr(res, err, next);
+  }
+});
+
+// ============================================================
+// Appendix F top-level path aliases (same handlers, explicit auth + csrf)
+// ============================================================
+const guard = [requireAuth, requireCsrf] as const;
+
+materialsRouter.post('/material-issues', ...guard, requireCapability('stock_adjust', 'edit'), async (req, res, next) => {
+  try {
+    const isReturn = req.body?.is_return === true || Number(req.body?.qty || 0) < 0;
+    if (isReturn) {
+      const normalized = {
+        ...req.body,
+        qty: Math.abs(Number(req.body?.qty || 0)),
+      };
+      const parsed = returnSchema.safeParse(normalized);
+      if (!parsed.success) {
+        res.status(422).json({ error: { code: 'validation_error', message: parsed.error.issues[0]?.message || 'Invalid return data.' } });
+        return;
+      }
+      req.body = normalized;
+      // Forward internally via express handle
+    }
+    // Delegate via internal dispatch matching /materials/issue or /materials/return
+    req.url = isReturn ? '/materials/return' : '/materials/issue';
+    materialsRouter(req, res, next);
+  } catch (err) {
+    sendErr(res, err, next);
+  }
+});
+
+materialsRouter.post('/stock-adjustments', ...guard, requireCapability('stock_adjust', 'edit'), (req, res, next) => {
+  req.url = '/materials/adjustments';
+  materialsRouter(req, res, next);
+});
+
+materialsRouter.get('/purchase-requests', ...guard, requireCapability('materials', 'view'), (req, res, next) => {
+  req.url = '/materials/purchase-requests';
+  materialsRouter(req, res, next);
+});
+
+materialsRouter.post('/purchase-requests', ...guard, requireCapability('purchase_request', 'edit'), (req, res, next) => {
+  req.url = '/materials/purchase-requests';
+  materialsRouter(req, res, next);
+});
+
+materialsRouter.post('/purchase-requests/:id/order', ...guard, requireCapability('purchase_process', 'edit'), (req, res, next) => {
+  req.url = `/materials/purchase-requests/${req.params.id}/mark-ordered`;
+  materialsRouter(req, res, next);
+});
+
+materialsRouter.post('/purchase-requests/:id/cancel', ...guard, requireCapability('purchase_request', 'edit'), (req, res, next) => {
+  req.url = `/materials/purchase-requests/${req.params.id}/cancel`;
+  materialsRouter(req, res, next);
+});
+
+
+// ============================================================
 // 11.6 Purchase Requests
 // ============================================================
 materialsRouter.get('/materials/purchase-requests', requireCapability('materials', 'view'), async (_req, res, next) => {

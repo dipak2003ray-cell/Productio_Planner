@@ -1,8 +1,9 @@
 import { query } from '../db/pool.js';
 import { getNumberSetting, HttpError } from '../orders/service.js';
 import { executeAutoPlanComputation, generateProposalInDb } from './service.js';
+import { computeAndPersistCapitalDailyRange } from '../stage6/service.js';
 
-export type PlanningJobType = 'auto_plan' | 'proposal';
+export type PlanningJobType = 'auto_plan' | 'proposal' | 'recompute_history';
 
 const DEFAULT_STUCK_JOB_TIMEOUT_MINUTES = 10;
 const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -12,16 +13,14 @@ export function formatReadableJobError(err: unknown, jobType?: PlanningJobType):
     return err.message;
   }
   const pgCode = typeof err === 'object' && err && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  const jobLabel = jobType === 'proposal' ? 'Proposal generation' : jobType === 'recompute_history' ? 'History recompute' : 'Auto-plan';
   if (/^(42|22|23|08|57|53)/.test(pgCode)) {
-    const label = jobType === 'proposal' ? 'Proposal generation' : 'Auto-plan';
-    return `${label} failed due to a database error. Check your plant/schedule data and try again.`;
+    return `${jobLabel} failed due to a database error. Check your plant/schedule data and try again.`;
   }
   const raw = err instanceof Error ? err.message : String(err || '');
   const firstLine = raw.split(/\r?\n/)[0]?.trim() || '';
   if (!firstLine) {
-    return jobType === 'proposal'
-      ? 'Proposal generation failed due to an unexpected engine error.'
-      : 'Auto-plan failed due to an unexpected engine error.';
+    return `${jobLabel} failed due to an unexpected engine error.`;
   }
   return firstLine.length > 240 ? `${firstLine.slice(0, 237)}...` : firstLine;
 }
@@ -163,6 +162,13 @@ export async function processPlanningJob(jobId: string): Promise<{ status: strin
         windowTo: String(p.windowTo),
         options: (p.options as Record<string, boolean>) || {},
       });
+    } else if (job.job_type === 'recompute_history') {
+      result = await computeAndPersistCapitalDailyRange(
+        String(p.fromDate),
+        String(p.toDate),
+        p.userId ? String(p.userId) : null,
+        Boolean(p.includeToday),
+      );
     } else {
       throw new Error(`Unsupported job type: ${job.job_type}`);
     }

@@ -23,14 +23,14 @@ interface SessionCreds {
   csrf: string;
 }
 
-async function createTempUserSession(role: string, suffix: string): Promise<SessionCreds> {
+async function createTempUserSession(role: string, suffix: string, employeeId: string | null = null): Promise<SessionCreds> {
   const email = `smoke_${role.toLowerCase()}_${suffix}@example.test`;
   const pwHash = await hashPassword('SmokeTestPass9');
   const uRes = await query<{ id: string }>(
-    `INSERT INTO users (name, email, password_hash, role, status)
-     VALUES ($1, $2, $3, $4, 'Active')
+    `INSERT INTO users (name, email, password_hash, role, employee_id, status)
+     VALUES ($1, $2, $3, $4, $5, 'Active')
      RETURNING id`,
-    [`Smoke ${role}`, email, pwHash, role],
+    [`Smoke ${role}`, email, pwHash, role, employeeId],
   );
   const userId = uRes.rows[0].id;
   const rawToken = crypto.randomBytes(24).toString('base64url');
@@ -66,8 +66,9 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     path: string,
     creds?: SessionCreds | null,
     body?: unknown,
+    extraHeaders?: Record<string, string>,
   ): Promise<{ status: number; json: Record<string, unknown>; text: string }> {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...(extraHeaders || {}) };
     if (creds) {
       headers.cookie = creds.cookie;
       if (method !== 'GET' && method !== 'HEAD') {
@@ -109,7 +110,7 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
 
   // Note: waitForJobDone closes over checkRoute declared inside the test; keep standalone helper below.
   let activeCheckRoute:
-    | ((creds: SessionCreds | null, method: string, path: string, body?: unknown, expectedMaxStatus?: number) => Promise<{ status: number; json: Record<string, unknown>; text: string }>)
+    | ((creds: SessionCreds | null, method: string, path: string, body?: unknown, expectedMaxStatus?: number, extraHeaders?: Record<string, string>) => Promise<{ status: number; json: Record<string, unknown>; text: string }>)
     | null = null;
   const checkRoute = (
     creds: SessionCreds | null,
@@ -117,7 +118,8 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     path: string,
     body?: unknown,
     expectedMaxStatus = 499,
-  ) => activeCheckRoute!(creds, method, path, body, expectedMaxStatus);
+    extraHeaders?: Record<string, string>,
+  ) => activeCheckRoute!(creds, method, path, body, expectedMaxStatus, extraHeaders);
 
   after(async () => {
     try {
@@ -245,9 +247,10 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       path: string,
       body?: unknown,
       expectedMaxStatus = 499,
+      extraHeaders?: Record<string, string>,
     ) {
       calls += 1;
-      const r = await req(method, path, creds, body);
+      const r = await req(method, path, creds, body, extraHeaders);
       const isSqlErr = r.json?.error && typeof r.json.error === 'object' && (r.json.error as { code?: string }).code === 'server_error';
       if (r.status >= 500 || isSqlErr || r.status > expectedMaxStatus) {
         errors.push(`${method} ${path} -> HTTP ${r.status}: ${r.text.slice(0, 220)}`);
@@ -797,7 +800,150 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     assert.equal(freshRow.status, 'running');
     await checkRoute(adminC, 'POST', `/api/jobs/${freshJob}/cancel`, {});
 
-    assert.ok(calls >= 60, `Expected >= 60 API calls, ran ${calls}`);
+    // 9. Stage 6 route coverage: Shop Floor, Receipts Edit, Despatch, Close Order, Dashboard, Capital, Metrics, Exports & Recompute History
+    const linkedOp = await createTempUserSession('Operator', `L_${tag}`, empId);
+    const salesUser = await createTempUserSession('Sales', `SL_${tag}`);
+    const financeUser = await createTempUserSession('Finance', `FN_${tag}`);
+
+    const ordS6No = `SMK-S6-${tag}`;
+    const ordS6Id = (await query<{ id: string }>(
+      `INSERT INTO orders (order_no, order_type, customer_id, division_id, order_date, priority, status, confirmed_at, advance_received_paise, created_by, updated_by)
+       VALUES ($1, 'Regular', $2, $3, CURRENT_DATE, 'Normal', 'Released', now(), 50000, $4, $4) RETURNING id`,
+      [custId, divId, adminC.userId],
+    )).rows[0].id;
+    const olS6Id = (await query<{ id: string }>(
+      `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date, unit_price_paise, created_by, updated_by)
+       VALUES ($1, 1, $2, 10, 'nos', $3::date, 20000, $4, $4) RETURNING id`,
+      [ordS6Id, fgId, dueStr, adminC.userId],
+    )).rows[0].id;
+    const jobS6Id = (await query<{ id: string }>(
+      `INSERT INTO jobs (job_no, order_line_id, qty, due_date, status, released_at, created_by, updated_by)
+       VALUES ($1, $2, 10, $3::date, 'Released', now(), $4, $4) RETURNING id`,
+      [`SMK-S6J-${tag}`, olS6Id, dueStr, adminC.userId],
+    )).rows[0].id;
+    const batchS6Id = (await query<{ id: string }>(
+      `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status, created_by, updated_by)
+       VALUES ($1, 1, $2, 10, $3::date, 'Released', $4, $4) RETURNING id`,
+      [jobS6Id, `SMK-S6B-${tag}`, dueStr, adminC.userId],
+    )).rows[0].id;
+    const opS6Id = (await query<{ id: string }>(
+      `INSERT INTO operations (batch_id, step_code, routing_seq, name, machine_group_id, planned_minutes, input_qty, output_qty, status, created_by, updated_by)
+       VALUES ($1, 'OP10', 10, 'Finish', $2, 60, 10, 10, 'Ready', $3, $3) RETURNING id`,
+      [batchS6Id, mgAId, adminC.userId],
+    )).rows[0].id;
+    await query(
+      `INSERT INTO operation_schedules (operation_id, scenario_id, machine_id, planned_start, planned_end)
+       VALUES ($1, $2, $3, now(), now() + interval '1 hour')`,
+      [opS6Id, liveScenId, mA1Id],
+    );
+    await query(
+      `INSERT INTO assignments (operation_id, scenario_id, employee_id, role, created_by, updated_by)
+       VALUES ($1, $2, $3, 'Operator', $4, $4)`,
+      [opS6Id, liveScenId, empId, adminC.userId],
+    );
+    await query(
+      `INSERT INTO material_issues (job_id, batch_id, rm_item_id, qty, issued_by, cost_paise, issued_at, created_by, updated_by)
+       VALUES ($1, $2, $3, 5, $4, 60000, now(), $4, $4)`,
+      [jobS6Id, batchS6Id, rmId, adminC.userId],
+    );
+
+    const floorToday = await checkRoute(linkedOp, 'GET', '/api/floor/my-jobs?range=today');
+    assert.equal(floorToday.status, 200);
+    await checkRoute(linkedOp, 'GET', '/api/floor/my-jobs?range=next_shift');
+    const langUpd = await checkRoute(linkedOp, 'PUT', '/api/me/language', { language: 'hi' });
+    assert.equal(langUpd.status, 200);
+    await checkRoute(linkedOp, 'PUT', '/api/me/language', { language: 'en' });
+
+    assert.equal((await checkRoute(linkedOp, 'POST', `/api/operations/${opS6Id}/start`, {})).status, 201);
+    assert.equal((await checkRoute(linkedOp, 'POST', `/api/operations/${opS6Id}/pause`, { reason: 'Tool change' })).status, 201);
+    assert.equal((await checkRoute(linkedOp, 'POST', `/api/operations/${opS6Id}/resume`, {})).status, 201);
+    assert.equal((await checkRoute(linkedOp, 'POST', `/api/operations/${opS6Id}/progress`, { event: 'quantity_update', qty_done: 5, qty_scrap: 0 })).status, 201);
+    assert.equal((await checkRoute(linkedOp, 'POST', `/api/operations/${opS6Id}/problem`, { type: 'Need help', note: 'Smoke check' })).status, 201);
+    assert.equal((await checkRoute(linkedOp, 'POST', `/api/operations/${opS6Id}/complete`, { qty_done: 10, qty_scrap: 0 })).status, 201);
+
+    const rcptS6Id = (await query<{ id: string }>(
+      `INSERT INTO purchase_receipts_expected (item_id, po_no, supplier, qty, expected_date, status, created_by, updated_by)
+       VALUES ($1, $2, 'Smoke Sup', 15, $3::date, 'Open', $4, $4) RETURNING id`,
+      [rmId, `PO-S6-${tag}`, dueStr, adminC.userId],
+    )).rows[0].id;
+    const rcptPatch = await checkRoute(adminC, 'PATCH', `/api/materials/receipts/${rcptS6Id}`, { expected_date: dueStr, qty: 20 });
+    assert.equal(rcptPatch.status, 200);
+
+    await checkRoute(adminC, 'GET', '/api/despatches/due?within_days=7');
+    await checkRoute(adminC, 'GET', `/api/orders/${ordS6No}/despatches`);
+    const todayIst = new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+    const dsp1 = await checkRoute(adminC, 'POST', `/api/orders/${ordS6No}/despatches`, {
+      despatch_date: todayIst,
+      vehicle_no: 'MH12S601',
+      lines: [{ batch_id: batchS6Id, qty: 4 }],
+    });
+    assert.equal(dsp1.status, 201);
+    const dsp1Id = String((dsp1.json.item as { id?: string })?.id || dsp1.json.id || '');
+    assert.ok(dsp1Id);
+
+    const dspPatch = await checkRoute(
+      adminC,
+      'PATCH',
+      `/api/despatches/${dsp1Id}`,
+      { vehicle_no: 'MH12S602', reason: 'Smoke edit', version: 1 },
+      499,
+      { 'If-Match': '1' },
+    );
+    assert.equal(dspPatch.status, 200);
+    const dspDel = await checkRoute(
+      adminC,
+      'DELETE',
+      `/api/despatches/${dsp1Id}`,
+      { reason: 'Smoke reverse', version: 2 },
+      499,
+      { 'If-Match': '2' },
+    );
+    assert.equal(dspDel.status, 204);
+
+    const dspFull = await checkRoute(adminC, 'POST', `/api/orders/${ordS6No}/despatches`, {
+      despatch_date: todayIst,
+      lines: [{ batch_id: batchS6Id, qty: 10 }],
+    });
+    assert.equal(dspFull.status, 201);
+    const closeRes = await checkRoute(adminC, 'POST', `/api/orders/${ordS6No}/close`, {});
+    assert.equal(closeRes.status, 200);
+
+    // Dashboard & Section 13 metrics + T16 capital RBAC
+    assert.equal((await checkRoute(adminC, 'GET', '/api/dashboard?period=30d')).status, 200);
+    const salesCap = await req('GET', `/api/orders/${ordS6No}/capital`, salesUser);
+    assert.equal(salesCap.status, 403);
+    assert.equal((salesCap.json.error as { message?: string })?.message, 'You do not have access.');
+    assert.equal((await checkRoute(financeUser, 'GET', `/api/orders/${ordS6No}/capital`)).status, 200);
+
+    for (const mPath of [
+      '/api/metrics/filters',
+      '/api/metrics/lead-time?period=30d',
+      '/api/metrics/capital?period=30d',
+      '/api/metrics/delivery?period=30d',
+      '/api/metrics/machines?period=30d',
+      '/api/metrics/people?period=30d',
+      '/api/metrics/materials?period=30d',
+      '/api/metrics/constraint?period=30d',
+      '/api/metrics/lead-time/export.pdf?period=30d',
+      `/api/schedule/day-plan?from=${workDay}&days=3&format=csv`,
+      `/api/schedule/day-plan?from=${workDay}&days=3&format=pdf`,
+      `/api/schedule/shift-plan?date=${workDay}&shift_code=A&format=csv`,
+      `/api/schedule/shift-plan?date=${workDay}&shift_code=A&format=pdf`,
+    ]) {
+      const mRes = await checkRoute(financeUser, 'GET', mPath);
+      assert.equal(mRes.status, 200, `${mPath} failed: ${mRes.text}`);
+    }
+    const emailShift = await checkRoute(adminC, 'POST', '/api/schedule/shift-plan/email', { date: workDay, shift_code: 'A' });
+    assert.equal(emailShift.status, 200);
+
+    const recompStart = await checkRoute(adminC, 'POST', '/api/settings/recompute-history', {});
+    assert.equal(recompStart.status, 202);
+    const recompId = String(recompStart.json.id || recompStart.json.job_id || '');
+    assert.ok(recompId);
+    const recompDone = await waitForJobDone(adminC, recompId, 60_000);
+    assert.equal(recompDone.json.status, 'succeeded', `Recompute job failed: ${recompDone.text}`);
+
+    assert.ok(calls >= 85, `Expected >= 85 API calls, ran ${calls}`);
     assert.equal(errors.length, 0, `API smoke test found errors:\n${errors.join('\n')}`);
   });
 });

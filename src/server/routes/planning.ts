@@ -23,6 +23,8 @@ import {
   validateAndMoveOperationTx,
 } from '../planning/service.js';
 import { cancelPlanningJob, enqueuePlanningJob, getPlanningJob } from '../planning/queue.js';
+import { buildPdfBuffer } from '../pdf.js';
+import { syncBatchAndOrderProgressTx } from '../stage6/service.js';
 
 export const planningRouter = Router();
 
@@ -39,6 +41,7 @@ const STAGE4_PREFIXES = [
   '/planning',
   '/batches',
   '/orders',
+  '/plan-runs',
 ];
 
 planningRouter.use((req: Request, res: Response, next: NextFunction) => {
@@ -268,118 +271,326 @@ planningRouter.get('/schedule', requireCapability('schedule_board', 'view'), asy
   }
 });
 
+function csvEsc(v: unknown): string {
+  const s = String(v ?? '');
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
 planningRouter.get('/schedule/shift-plan', requireCapability('shift_plan', 'view'), async (req, res, next) => {
   try {
     const scenarioId = await resolveScenarioId(req.query.scenario_id || req.query.scenario);
-    const dateStr = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date) ? req.query.date : toIstDateOnly(new Date());
-    const shiftFilter = typeof req.query.shift_code === 'string' ? req.query.shift_code : 'ALL';
+    const todayIst = toIstDateOnly(new Date());
+    const dateStr = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date) ? req.query.date : todayIst;
+    const rawShift = typeof req.query.shift_code === 'string' ? req.query.shift_code.trim() : '';
+    const departmentId = typeof req.query.department_id === 'string' ? req.query.department_id.trim() : '';
+    const supervisorId = typeof req.query.supervisor_id === 'string' ? req.query.supervisor_id.trim() : '';
+    const constraintOnly = req.query.constraint_only === 'true';
+    const groupBy = req.query.group_by === 'supervisor' ? 'supervisor' : 'department';
+    const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : 'json';
+
+    const rawSettings = await loadSettingsMap({ query });
+    const shiftsRes = await query<{ shift_code: string; start_time: string; end_time: string }>(
+      `SELECT DISTINCT shift_code, start_time::text, end_time::text
+         FROM shifts WHERE is_active = true ORDER BY start_time::text, shift_code`,
+    );
+    const shiftDefs: Array<{ shift_code: string; start_time: string; end_time: string }> = [];
+    for (const s of shiftsRes.rows) {
+      if (!shiftDefs.some((x) => x.shift_code === s.shift_code)) shiftDefs.push(s);
+    }
+    const shiftOptions = shiftDefs.map((s) => s.shift_code);
+
+    // Default shift selection when omitted or 'AUTO': pick shift currently in progress or next starting in IST
+    let shiftFilter = rawShift;
+    if (!shiftFilter || shiftFilter.toUpperCase() === 'AUTO') {
+      if (shiftDefs.length > 0) {
+        const nowIst = new Date(Date.now() + 330 * 60_000);
+        const nowMin = nowIst.getUTCHours() * 60 + nowIst.getUTCMinutes();
+        const parseMin = (t: string) => {
+          const [h, m] = t.split(':').map(Number);
+          return (h || 0) * 60 + (m || 0);
+        };
+        const currentShift = shiftDefs.find((s) => {
+          const sm = parseMin(s.start_time);
+          const em = parseMin(s.end_time);
+          return em > sm ? nowMin >= sm && nowMin < em : nowMin >= sm || nowMin < em;
+        });
+        const nextShift = shiftDefs.find((s) => parseMin(s.start_time) >= nowMin);
+        shiftFilter = (currentShift || nextShift || shiftDefs[0]).shift_code;
+      } else {
+        shiftFilter = 'ALL';
+      }
+    }
+
+    // Compute Prev / Next shift navigation links
+    const addDay = (d: string, delta: number) => {
+      const dt = new Date(`${d}T00:00:00Z`);
+      dt.setUTCDate(dt.getUTCDate() + delta);
+      return dt.toISOString().slice(0, 10);
+    };
+    let prevShift = { date: addDay(dateStr, -1), shift_code: shiftFilter };
+    let nextShift = { date: addDay(dateStr, 1), shift_code: shiftFilter };
+    if (shiftFilter !== 'ALL' && shiftOptions.length > 0) {
+      const idx = shiftOptions.indexOf(shiftFilter);
+      if (idx >= 0) {
+        prevShift = idx > 0
+          ? { date: dateStr, shift_code: shiftOptions[idx - 1] }
+          : { date: addDay(dateStr, -1), shift_code: shiftOptions[shiftOptions.length - 1] };
+        nextShift = idx < shiftOptions.length - 1
+          ? { date: dateStr, shift_code: shiftOptions[idx + 1] }
+          : { date: addDay(dateStr, 1), shift_code: shiftOptions[0] };
+      }
+    }
 
     const dayStartMs = Date.parse(`${dateStr}T00:00:00+05:30`);
     const dayEndMs = dayStartMs + 86_400_000;
 
-    const [rawSettings, shiftsRes, machinesRes, opsRes, dtRes] = await Promise.all([
-      loadSettingsMap({ query }),
-      query<{ shift_code: string; start_time: string; end_time: string }>(
-        `SELECT DISTINCT shift_code, start_time::text, end_time::text FROM shifts WHERE is_active = true ORDER BY shift_code`,
-      ),
-      query<{ id: string; code: string; name: string; status: string; department_id: string | null; department_name: string | null; machine_group_id: string; group_code: string }>(
-        `SELECT m.id, m.code, m.name, m.status, m.department_id, COALESCE(d.name, 'Unassigned') AS department_name,
-                m.machine_group_id, mg.code AS group_code
-           FROM machines m
-           JOIN machine_groups mg ON mg.id = m.machine_group_id
-           LEFT JOIN departments d ON d.id = m.department_id
-          WHERE m.is_active = true
-          ORDER BY COALESCE(d.name, 'Unassigned'), m.code`,
-      ),
-      query<{
-        operation_id: string; machine_id: string; planned_start: Date; planned_end: Date;
-        order_no: string; batch_code: string; item_name: string; op_name: string;
-        output_qty: string; uom: string; setup_applied_min: number; operators_needed: number;
-        assigned_count: number; short_mat: number; due_date: Date | string;
-      }>(
-        `SELECT op.id AS operation_id, os.machine_id, os.planned_start, os.planned_end,
-                o.order_no, b.batch_code, i.name AS item_name, op.name AS op_name,
-                op.output_qty, ol.uom, op.setup_applied_min, op.operators_needed,
-                (SELECT COUNT(*)::int FROM assignments a WHERE a.operation_id = op.id AND a.scenario_id = $1 AND a.is_active = true) AS assigned_count,
-                (SELECT COUNT(*)::int FROM material_requirements mr WHERE mr.batch_id = op.batch_id AND mr.step_code = op.step_code AND mr.status = 'Short' AND mr.is_active = true) AS short_mat,
-                b.due_date
-           FROM operation_schedules os
-           JOIN operations op ON op.id = os.operation_id
-           JOIN batches b ON b.id = op.batch_id
-           JOIN jobs j ON j.id = b.job_id
-           JOIN order_lines ol ON ol.id = j.order_line_id
-           JOIN orders o ON o.id = ol.order_id
-           JOIN items i ON i.id = ol.item_id
-          WHERE os.scenario_id = $1 AND os.is_active = true AND op.is_active = true
-            AND os.planned_end >= $2::timestamptz AND os.planned_start <= $3::timestamptz
-          ORDER BY os.planned_start`,
-        [scenarioId, new Date(dayStartMs).toISOString(), new Date(dayEndMs).toISOString()],
-      ),
-      query<{ machine_id: string; reason: string; start_time: Date; end_time: Date }>(
-        `SELECT machine_id, reason, start_at AS start_time, end_at AS end_time FROM machine_downtime
-          WHERE is_active = true AND end_at >= $1::timestamptz AND start_at <= $2::timestamptz`,
-        [new Date(dayStartMs).toISOString(), new Date(dayEndMs).toISOString()],
-      ),
-    ]);
-    const pinnedKey = getPinnedConstraintKey(rawSettings);
+    const machinesRes = await query<{
+      id: string; code: string; name: string; status: string;
+      department_id: string | null; department_name: string | null;
+      supervisor_employee_id: string | null; supervisor_name: string | null;
+      machine_group_id: string; group_code: string;
+    }>(
+      `SELECT m.id, m.code, m.name, m.status, m.department_id, COALESCE(d.name, 'Unassigned') AS department_name,
+              d.supervisor_employee_id, sup.name AS supervisor_name,
+              m.machine_group_id, mg.code AS group_code
+         FROM machines m
+         JOIN machine_groups mg ON mg.id = m.machine_group_id
+         LEFT JOIN departments d ON d.id = m.department_id
+         LEFT JOIN employees sup ON sup.id = d.supervisor_employee_id
+        WHERE m.is_active = true
+        ORDER BY COALESCE(d.name, 'Unassigned'), m.code`,
+    );
 
-    const shiftOptions = shiftsRes.rows.map((s) => s.shift_code).filter((v, i, a) => a.indexOf(v) === i);
-    const activeShiftDef = shiftFilter !== 'ALL' ? shiftsRes.rows.find((s) => s.shift_code === shiftFilter) : null;
+    const opsRes = await query<{
+      operation_id: string; machine_id: string; planned_start: Date; planned_end: Date;
+      order_no: string; batch_code: string; item_name: string; op_name: string;
+      output_qty: string; uom: string; setup_applied_min: number; operators_needed: number;
+      assigned_count: number; short_mat: number; due_date: Date | string; status: string;
+    }>(
+      `SELECT op.id AS operation_id, os.machine_id, os.planned_start, os.planned_end,
+              o.order_no, b.batch_code, i.name AS item_name, op.name AS op_name,
+              op.output_qty, ol.uom, op.setup_applied_min, op.operators_needed,
+              (SELECT COUNT(*)::int FROM assignments a WHERE a.operation_id = op.id AND a.scenario_id = $1 AND a.is_active = true) AS assigned_count,
+              (SELECT COUNT(*)::int FROM material_requirements mr WHERE mr.batch_id = op.batch_id AND mr.step_code = op.step_code AND mr.status = 'Short' AND mr.is_active = true) AS short_mat,
+              b.due_date, op.status
+         FROM operation_schedules os
+         JOIN operations op ON op.id = os.operation_id
+         JOIN batches b ON b.id = op.batch_id
+         JOIN jobs j ON j.id = b.job_id
+         JOIN order_lines ol ON ol.id = j.order_line_id
+         JOIN orders o ON o.id = ol.order_id
+         JOIN items i ON i.id = ol.item_id
+        WHERE os.scenario_id = $1 AND os.is_active = true AND op.is_active = true AND op.status <> 'Cancelled'
+          AND os.planned_end >= $2::timestamptz AND os.planned_start <= $3::timestamptz
+        ORDER BY os.planned_start`,
+      [scenarioId, new Date(dayStartMs - 86_400_000).toISOString(), new Date(dayEndMs + 2 * 86_400_000).toISOString()],
+    );
+
+    const assignRes = await query<{ operation_id: string; employee_id: string; employee_name: string }>(
+      `SELECT a.operation_id, a.employee_id, e.name AS employee_name
+         FROM assignments a
+         JOIN employees e ON e.id = a.employee_id
+        WHERE a.scenario_id = $1 AND a.is_active = true AND a.employee_id IS NOT NULL
+        ORDER BY e.name`,
+      [scenarioId],
+    );
+    const opsOperators = new Map<string, string[]>();
+    for (const a of assignRes.rows) {
+      if (!opsOperators.has(a.operation_id)) opsOperators.set(a.operation_id, []);
+      opsOperators.get(a.operation_id)!.push(a.employee_name);
+    }
+
+    const dtRes = await query<{ machine_id: string; reason: string; start_time: Date; end_time: Date }>(
+      `SELECT machine_id, reason, start_at AS start_time, end_at AS end_time FROM machine_downtime
+        WHERE is_active = true AND end_at >= $1::timestamptz AND start_at <= $2::timestamptz`,
+      [new Date(dayStartMs).toISOString(), new Date(dayEndMs + 86_400_000).toISOString()],
+    );
+
+    const pinnedKey = getPinnedConstraintKey(rawSettings);
+    const activeShiftDef = shiftFilter !== 'ALL' ? shiftDefs.find((s) => s.shift_code === shiftFilter) : null;
+    const shiftWinBounds = (dBaseMs: number, sDef: { start_time: string; end_time: string }) => {
+      const [sh, sm] = sDef.start_time.split(':').map(Number);
+      const [eh, em] = sDef.end_time.split(':').map(Number);
+      const startMin = (sh || 0) * 60 + (sm || 0);
+      const endMin = (eh || 0) * 60 + (em || 0);
+      const wStart = dBaseMs + startMin * 60_000;
+      const wEnd = dBaseMs + (endMin <= startMin ? endMin + 1440 : endMin) * 60_000;
+      return { wStart, wEnd };
+    };
+
     let winStartMs = dayStartMs;
     let winEndMs = dayEndMs;
     if (activeShiftDef) {
-      const [sh, sm] = activeShiftDef.start_time.split(':').map(Number);
-      const [eh, em] = activeShiftDef.end_time.split(':').map(Number);
-      winStartMs = dayStartMs + ((sh || 0) * 60 + (sm || 0)) * 60_000;
-      const endMin = (eh || 0) * 60 + (em || 0);
-      const startMin = (sh || 0) * 60 + (sm || 0);
-      winEndMs = dayStartMs + (endMin <= startMin ? endMin + 1440 : endMin) * 60_000;
+      const b = shiftWinBounds(dayStartMs, activeShiftDef);
+      winStartMs = b.wStart;
+      winEndMs = b.wEnd;
     }
 
-    const cards = machinesRes.rows.map((rawM) => {
-      const m = {
+    const filteredMachines = machinesRes.rows
+      .map((rawM) => ({
         ...rawM,
         is_constraint: isGroupConstraint({ id: rawM.machine_group_id, code: rawM.group_code }, pinnedKey),
-      };
+      }))
+      .filter((m) => (!departmentId || m.department_id === departmentId))
+      .filter((m) => (!supervisorId || m.supervisor_employee_id === supervisorId))
+      .filter((m) => (!constraintOnly || m.is_constraint));
+
+    const cards = filteredMachines.map((m) => {
       const mOps = opsRes.rows
         .filter((o) => o.machine_id === m.id)
         .filter((o) => new Date(o.planned_end).getTime() > winStartMs && new Date(o.planned_start).getTime() < winEndMs)
         .map((o) => {
-          const sMs = Math.max(winStartMs, new Date(o.planned_start).getTime());
-          const eMs = Math.min(winEndMs, new Date(o.planned_end).getTime());
-          const totalMin = Math.max(1, (new Date(o.planned_end).getTime() - new Date(o.planned_start).getTime()) / 60_000);
+          const opStartMs = new Date(o.planned_start).getTime();
+          const opEndMs = new Date(o.planned_end).getTime();
+          const sMs = Math.max(winStartMs, opStartMs);
+          const eMs = Math.min(winEndMs, opEndMs);
           const inShiftMin = Math.max(0, (eMs - sMs) / 60_000);
           const outQty = Number(o.output_qty || 0);
           const isWhole = ['nos', 'set'].includes((o.uom || '').toLowerCase());
-          const targets = computeShiftTargets(outQty, isWhole, [
-            { shift_code: shiftFilter, date: dateStr, start_ms: winStartMs, end_ms: winEndMs, op_working_min_in_shift: inShiftMin },
-            { shift_code: 'OTHER', date: dateStr, start_ms: 0, end_ms: 0, op_working_min_in_shift: Math.max(0, totalMin - inShiftMin) },
-          ]);
+
+          // T41: compute curve across every shift window spanned by [opStartMs, opEndMs)
+          let targetQty = outQty;
+          if (activeShiftDef && shiftDefs.length > 0) {
+            const touched: Array<{ shift_code: string; date: string; start_ms: number; end_ms: number; op_working_min_in_shift: number }> = [];
+            const firstDay = addDay(toIstDateOnly(new Date(opStartMs)), -1);
+            const lastDay = addDay(toIstDateOnly(new Date(opEndMs)), 1);
+            let curD = firstDay;
+            let guardDays = 0;
+            while (curD <= lastDay && guardDays < 30) {
+              const base = Date.parse(`${curD}T00:00:00+05:30`);
+              for (const sd of shiftDefs) {
+                const wb = shiftWinBounds(base, sd);
+                const ov = Math.max(0, Math.min(opEndMs, wb.wEnd) - Math.max(opStartMs, wb.wStart)) / 60_000;
+                if (ov > 0.01) {
+                  touched.push({
+                    shift_code: sd.shift_code,
+                    date: curD,
+                    start_ms: wb.wStart,
+                    end_ms: wb.wEnd,
+                    op_working_min_in_shift: ov,
+                  });
+                }
+              }
+              curD = addDay(curD, 1);
+              guardDays += 1;
+            }
+            if (touched.length > 0) {
+              const curve = computeShiftTargets(outQty, isWhole, touched);
+              const hit = curve.find((c) => c.date === dateStr && c.shift_code === shiftFilter);
+              if (hit) targetQty = hit.target;
+            }
+          }
+
           const notes: string[] = [];
           if (m.is_constraint) notes.push('Constraint');
           if (o.short_mat > 0) notes.push('Material short');
           if (o.assigned_count < o.operators_needed) notes.push(`Needs ${o.operators_needed - o.assigned_count} more`);
           return {
             ...o,
-            time_in_shift: `${formatIstDateTimeShort(new Date(sMs)).slice(-5)}–${formatIstDateTimeShort(new Date(eMs)).slice(-5)}`,
-            shift_target: targets[0]?.target ?? outQty,
+            operators: opsOperators.get(o.operation_id) || [],
+            time_in_shift: `${formatIstDateTimeShort(new Date(sMs)).slice(-5)}-${formatIstDateTimeShort(new Date(eMs)).slice(-5)}`,
+            shift_target: targetQty,
             notes,
             in_shift_hours: Math.round((inShiftMin / 60) * 100) / 100,
           };
         });
       const mDt = dtRes.rows.filter((d) => d.machine_id === m.id && new Date(d.end_time).getTime() > winStartMs && new Date(d.start_time).getTime() < winEndMs);
-      return {
-        machine: m,
-        operations: mOps,
-        downtime: mDt,
-      };
+      return { machine: m, operations: mOps, downtime: mDt };
     });
 
     const allOps = cards.flatMap((c) => c.operations);
+
+    if (format === 'csv') {
+      const header = 'date,shift_code,department,supervisor,machine_code,machine_name,time,order_no,batch_code,item_name,operation,shift_target,uom,operators,material,notes';
+      const lines: string[] = [header];
+      for (const c of cards) {
+        for (const op of c.operations) {
+          lines.push([
+            dateStr, shiftFilter, c.machine.department_name || 'Unassigned', c.machine.supervisor_name || '',
+            c.machine.code, c.machine.name, op.time_in_shift, op.order_no, op.batch_code, op.item_name,
+            op.op_name, op.shift_target, op.uom, op.operators.join('; '), op.short_mat > 0 ? 'Short' : 'Ready',
+            op.notes.join('; '),
+          ].map(csvEsc).join(','));
+        }
+      }
+      await writeAuditLog({ userId: req.user!.id, entity: 'shift_plan', entityId: `${dateStr}:${shiftFilter}`, action: 'Export', after: { format: 'csv', rows: lines.length - 1 } });
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="shift-plan-${dateStr}-${shiftFilter}.csv"`);
+      res.send(lines.join('\n'));
+      return;
+    }
+
+    if (format === 'pdf') {
+      const groupsMap = new Map<string, typeof cards>();
+      for (const c of cards) {
+        if (c.operations.length === 0 && c.downtime.length === 0) continue;
+        const gKey = groupBy === 'supervisor'
+          ? (c.machine.supervisor_name || 'Unassigned supervisor')
+          : (c.machine.department_name || 'Unassigned');
+        if (!groupsMap.has(gKey)) groupsMap.set(gKey, []);
+        groupsMap.get(gKey)!.push(c);
+      }
+      if (groupsMap.size === 0) {
+        groupsMap.set('Shift Plan', cards.slice(0, 1));
+      }
+      const sections = Array.from(groupsMap.entries()).map(([groupTitle, gCards]) => {
+        const rows: string[][] = [];
+        for (const c of gCards) {
+          if (c.operations.length === 0) {
+            rows.push([`${c.machine.code} ${c.machine.name}`, '-', '-', '-', 'No operations scheduled', '-', '', '-']);
+          } else {
+            for (const op of c.operations) {
+              rows.push([
+                c.machine.code,
+                op.time_in_shift,
+                `${op.order_no} / ${op.batch_code}`,
+                op.item_name,
+                op.op_name,
+                `${op.shift_target} ${op.uom}`,
+                '', // Blank 'Actual quantity' column (Section 27.5)
+                op.notes.join(', ') || (op.short_mat > 0 ? 'Short' : 'OK'),
+              ]);
+            }
+          }
+        }
+        return {
+          heading: `${groupBy === 'supervisor' ? 'Supervisor' : 'Department'}: ${groupTitle}`,
+          subheading: `Date: ${dateStr} | Shift: ${shiftFilter} | Operations: ${gCards.reduce((s, c) => s + c.operations.length, 0)}`,
+          columns: [
+            { header: 'Machine', width: 65 },
+            { header: 'Time', width: 68 },
+            { header: 'Order / Batch', width: 92 },
+            { header: 'Item', width: 95 },
+            { header: 'Operation', width: 85 },
+            { header: 'Target', width: 52, align: 'right' as const },
+            { header: 'Actual qty', width: 55, align: 'right' as const },
+            { header: 'Notes', width: 65 },
+          ],
+          rows,
+          signatureLine: `Supervisor sign-off (${groupTitle}):`,
+        };
+      });
+
+      const buf = buildPdfBuffer({
+        title: `Shift Plan - ${dateStr} (${shiftFilter})`,
+        subtitle: `Grouped by ${groupBy === 'supervisor' ? 'Supervisor' : 'Department'}`,
+        orientation: 'portrait',
+        pageBreakBetweenSections: true,
+        sections,
+      });
+      await writeAuditLog({ userId: req.user!.id, entity: 'shift_plan', entityId: `${dateStr}:${shiftFilter}`, action: 'Export', after: { format: 'pdf' } });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="shift-plan-${dateStr}-${shiftFilter}.pdf"`);
+      res.send(buf);
+      return;
+    }
+
     res.json({
       date: dateStr,
       shift_code: shiftFilter,
       shifts: shiftOptions,
+      prev_shift: prevShift,
+      next_shift: nextShift,
       tiles: {
         machines_in_use: cards.filter((c) => c.operations.length > 0).length,
         operations: allOps.length,
@@ -396,12 +607,73 @@ planningRouter.get('/schedule/shift-plan', requireCapability('shift_plan', 'view
   }
 });
 
+planningRouter.post('/schedule/shift-plan/email', requireCapability('shift_plan', 'edit'), async (req, res, next) => {
+  try {
+    const dateStr = typeof req.body?.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
+      ? req.body.date
+      : toIstDateOnly(new Date());
+    const shiftCode = typeof req.body?.shift_code === 'string' ? req.body.shift_code : 'ALL';
+
+    const deptsRes = await query<{
+      id: string;
+      name: string;
+      supervisor_name: string | null;
+      supervisor_email: string | null;
+    }>(
+      `SELECT d.id, d.name, sup.name AS supervisor_name, sup.email AS supervisor_email
+         FROM departments d
+         LEFT JOIN employees sup ON sup.id = d.supervisor_employee_id AND sup.is_active = true
+        WHERE d.is_active = true
+        ORDER BY d.name`,
+    );
+
+    const sent: Array<{ department: string; supervisor: string; email: string }> = [];
+    const skipped: Array<{ department: string; supervisor: string | null; reason: string }> = [];
+    for (const d of deptsRes.rows) {
+      if (d.supervisor_name && d.supervisor_email) {
+        sent.push({ department: d.name, supervisor: d.supervisor_name, email: d.supervisor_email });
+      } else {
+        skipped.push({
+          department: d.name,
+          supervisor: d.supervisor_name,
+          reason: 'No email',
+        });
+      }
+    }
+
+    await writeAuditLog({
+      userId: req.user!.id,
+      entity: 'shift_plan',
+      entityId: `${dateStr}:${shiftCode}`,
+      action: 'Update',
+      after: { action: 'email_supervisors', sent_count: sent.length, skipped_count: skipped.length, sent, skipped },
+    });
+
+    res.json({
+      ok: true,
+      date: dateStr,
+      shift_code: shiftCode,
+      sent,
+      skipped,
+      toast: sent.length > 0
+        ? `Sent shift plan to ${sent.length} supervisor(s)${skipped.length > 0 ? `; ${skipped.length} skipped (No email).` : '.'}`
+        : `No supervisor emails configured (${skipped.length} skipped: No email).`,
+    });
+  } catch (err) {
+    sendHttpErr(res, err, next);
+  }
+});
+
 planningRouter.get('/schedule/day-plan', requireCapability('day_plan', 'view'), async (req, res, next) => {
   try {
     const scenarioId = await resolveScenarioId(req.query.scenario_id || req.query.scenario);
     const today = toIstDateOnly(new Date());
     const fromDate = typeof req.query.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from) ? req.query.from : today;
     const days = Math.min(28, Math.max(1, Number(req.query.days || 7)));
+    const departmentId = typeof req.query.department_id === 'string' ? req.query.department_id.trim() : '';
+    const groupId = typeof req.query.group_id === 'string' ? req.query.group_id.trim() : '';
+    const format = typeof req.query.format === 'string' ? req.query.format.toLowerCase() : 'json';
+
     const fromMs = Date.parse(`${fromDate}T00:00:00+05:30`);
     const toMs = fromMs + days * 86_400_000;
 
@@ -410,11 +682,11 @@ planningRouter.get('/schedule/day-plan', requireCapability('day_plan', 'view'), 
       dates.push(toIstDateOnly(new Date(fromMs + i * 86_400_000 + 3_600_000)));
     }
 
-    const [rawSettings, machinesRes, opsRes, dtRes] = await Promise.all([
+    const [rawSettings, machinesRes, opsRes, dtRes, assignRes] = await Promise.all([
       loadSettingsMap({ query }),
-      query<{ id: string; code: string; name: string; status: string; machine_group_id: string; group_code: string; group_name: string; department_name: string | null }>(
+      query<{ id: string; code: string; name: string; status: string; machine_group_id: string; group_code: string; group_name: string; department_id: string | null; department_name: string | null }>(
         `SELECT m.id, m.code, m.name, m.status, m.machine_group_id, mg.code AS group_code, mg.name AS group_name,
-                d.name AS department_name
+                m.department_id, d.name AS department_name
            FROM machines m
            JOIN machine_groups mg ON mg.id = m.machine_group_id
            LEFT JOIN departments d ON d.id = m.department_id
@@ -423,12 +695,13 @@ planningRouter.get('/schedule/day-plan', requireCapability('day_plan', 'view'), 
       ),
       query<{
         operation_id: string; machine_id: string; planned_start: Date; planned_end: Date; locked: boolean;
-        order_no: string; batch_code: string; item_name: string; op_name: string; step_code: string;
-        status: string; due_date: Date | string; output_qty: string; uom: string;
+        order_no: string; batch_code: string; item_code: string; item_name: string; op_name: string; step_code: string;
+        status: string; due_date: Date | string; output_qty: string; uom: string; short_mat: number;
       }>(
         `SELECT op.id AS operation_id, os.machine_id, os.planned_start, os.planned_end, os.locked,
-                o.order_no, b.batch_code, i.name AS item_name, op.name AS op_name, op.step_code,
-                op.status, b.due_date, op.output_qty, ol.uom
+                o.order_no, b.batch_code, i.code AS item_code, i.name AS item_name, op.name AS op_name, op.step_code,
+                op.status, b.due_date, op.output_qty, ol.uom,
+                (SELECT COUNT(*)::int FROM material_requirements mr WHERE mr.batch_id = op.batch_id AND mr.step_code = op.step_code AND mr.status = 'Short' AND mr.is_active = true) AS short_mat
            FROM operation_schedules os
            JOIN operations op ON op.id = os.operation_id
            JOIN batches b ON b.id = op.batch_id
@@ -436,7 +709,7 @@ planningRouter.get('/schedule/day-plan', requireCapability('day_plan', 'view'), 
            JOIN order_lines ol ON ol.id = j.order_line_id
            JOIN orders o ON o.id = ol.order_id
            JOIN items i ON i.id = ol.item_id
-          WHERE os.scenario_id = $1 AND os.is_active = true AND op.is_active = true
+          WHERE os.scenario_id = $1 AND os.is_active = true AND op.is_active = true AND op.status <> 'Cancelled'
             AND os.planned_end >= $2::timestamptz AND os.planned_start <= $3::timestamptz
           ORDER BY os.planned_start ASC`,
         [scenarioId, new Date(fromMs).toISOString(), new Date(toMs).toISOString()],
@@ -446,11 +719,28 @@ planningRouter.get('/schedule/day-plan', requireCapability('day_plan', 'view'), 
           WHERE is_active = true AND end_at >= $1::timestamptz AND start_at <= $2::timestamptz`,
         [new Date(fromMs).toISOString(), new Date(toMs).toISOString()],
       ),
+      query<{ operation_id: string; employee_name: string }>(
+        `SELECT a.operation_id, e.name AS employee_name
+           FROM assignments a JOIN employees e ON e.id = a.employee_id
+          WHERE a.scenario_id = $1 AND a.is_active = true AND a.employee_id IS NOT NULL
+          ORDER BY e.name`,
+        [scenarioId],
+      ),
     ]);
 
+    const opsOperators = new Map<string, string[]>();
+    for (const a of assignRes.rows) {
+      if (!opsOperators.has(a.operation_id)) opsOperators.set(a.operation_id, []);
+      opsOperators.get(a.operation_id)!.push(a.employee_name);
+    }
+
+    const filteredMachines = machinesRes.rows
+      .filter((m) => (!departmentId || m.department_id === departmentId))
+      .filter((m) => (!groupId || m.machine_group_id === groupId));
+
     const pinnedKey = getPinnedConstraintKey(rawSettings);
-    const { calendars } = await buildMachineCalendarMap({ query }, fromDate, Math.max(7, days), machinesRes.rows.map((m) => m.id));
-    const rows = machinesRes.rows.map((rawM) => {
+    const { calendars } = await buildMachineCalendarMap({ query }, fromDate, Math.max(7, days), filteredMachines.map((m) => m.id));
+    const rows = filteredMachines.map((rawM) => {
       const m = {
         ...rawM,
         is_constraint: isGroupConstraint({ id: rawM.machine_group_id, code: rawM.group_code }, pinnedKey),
@@ -481,20 +771,79 @@ planningRouter.get('/schedule/day-plan', requireCapability('day_plan', 'view'), 
           downtime_min: Math.round(dtMin),
           load_pct: pct,
           zone: loadZone(pct),
-          operations: dayOps.map((o) => ({
-            operation_id: o.operation_id,
-            order_no: o.order_no,
-            batch_code: o.batch_code,
-            op_name: o.op_name,
-            step_code: o.step_code,
-            status: o.status,
-            locked: o.locked,
-            time_range: `${formatIstDateTimeShort(new Date(Math.max(dStart, new Date(o.planned_start).getTime()))).slice(-5)}–${formatIstDateTimeShort(new Date(Math.min(dEnd, new Date(o.planned_end).getTime()))).slice(-5)}`,
-          })),
+          operations: dayOps.map((o) => {
+            const ovS = Math.max(dStart, new Date(o.planned_start).getTime());
+            const ovE = Math.min(dEnd, new Date(o.planned_end).getTime());
+            const totalMin = Math.max(1, (new Date(o.planned_end).getTime() - new Date(o.planned_start).getTime()) / 60_000);
+            const dayMin = Math.max(0, (ovE - ovS) / 60_000);
+            const isWhole = ['nos', 'set'].includes((o.uom || '').toLowerCase());
+            const rawShare = (Number(o.output_qty || 0) * dayMin) / totalMin;
+            const dayTarget = isWhole ? Math.round(rawShare) : Math.round(rawShare * 1000) / 1000;
+            return {
+              operation_id: o.operation_id,
+              order_no: o.order_no,
+              batch_code: o.batch_code,
+              item_code: o.item_code,
+              item_name: o.item_name,
+              op_name: o.op_name,
+              step_code: o.step_code,
+              status: o.status,
+              locked: o.locked,
+              uom: o.uom,
+              day_target_qty: dayTarget,
+              material_status: o.short_mat > 0 ? 'Short' : 'Covered',
+              operators: opsOperators.get(o.operation_id) || [],
+              time_range: `${formatIstDateTimeShort(new Date(ovS)).slice(-5)}-${formatIstDateTimeShort(new Date(ovE)).slice(-5)}`,
+            };
+          }),
         };
       });
       return { machine: m, cells };
     });
+
+    if (format === 'csv') {
+      const header = `machine_code,machine_name,department,group,${dates.map((d) => `${d}_load_pct,${d}_ops`).join(',')}`;
+      const lines = [header];
+      for (const r of rows) {
+        const cols: string[] = [r.machine.code, r.machine.name, r.machine.department_name || '', r.machine.group_name];
+        for (const c of r.cells) {
+          cols.push(String(c.load_pct));
+          cols.push(c.operations.map((o) => `${o.order_no}:${o.op_name}(${o.time_range})`).join('; '));
+        }
+        lines.push(cols.map(csvEsc).join(','));
+      }
+      await writeAuditLog({ userId: req.user!.id, entity: 'day_plan', entityId: fromDate, action: 'Export', after: { format: 'csv', days } });
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="day-plan-${fromDate}.csv"`);
+      res.send(lines.join('\n'));
+      return;
+    }
+
+    if (format === 'pdf') {
+      const buf = buildPdfBuffer({
+        title: `Day Plan (${fromDate}, ${days} days)`,
+        subtitle: 'Machine daily load percentages and scheduled hours',
+        orientation: 'landscape',
+        sections: [{
+          heading: 'Daily Load Summary',
+          columns: [
+            { header: 'Machine', width: 95 },
+            { header: 'Group', width: 85 },
+            ...dates.map((d) => ({ header: d.slice(5), width: Math.max(48, Math.floor(560 / Math.max(1, dates.length))), align: 'right' as const })),
+          ],
+          rows: rows.map((r) => [
+            `${r.machine.code} ${r.machine.name}`,
+            r.machine.group_name,
+            ...r.cells.map((c) => `${c.load_pct}% (${c.operations.length})`),
+          ]),
+        }],
+      });
+      await writeAuditLog({ userId: req.user!.id, entity: 'day_plan', entityId: fromDate, action: 'Export', after: { format: 'pdf', days } });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="day-plan-${fromDate}.pdf"`);
+      res.send(buf);
+      return;
+    }
 
     res.json({ scenario_id: scenarioId, from: fromDate, days, dates, rows });
   } catch (err) {
@@ -1036,11 +1385,59 @@ planningRouter.post('/auto-plan', requireCapability('planning_actions', 'edit'),
   }
 });
 
-planningRouter.get('/jobs/:id', requireCapability('planning_workspace', 'view'), async (req, res, next) => {
+planningRouter.get('/jobs/:id', requireAuth, requireCsrf, async (req, res, next) => {
   try {
+    if (!canView(req.user!.role, 'planning_workspace') && !canView(req.user!.role, 'settings_users')) {
+      res.status(403).json({ error: { code: 'forbidden', message: `Your role (${req.user!.role}) does not have permission for this action.` } });
+      return;
+    }
     const job = await getPlanningJob(String(req.params.id));
     if (!job) { res.status(404).json({ error: { code: 'not_found', message: 'Job not found.' } }); return; }
     res.json(job);
+  } catch (err) {
+    sendHttpErr(res, err, next);
+  }
+});
+
+planningRouter.get('/plan-runs', requireCapability('planning_workspace', 'view'), async (_req, res, next) => {
+  try {
+    const r = await query<{
+      id: string;
+      job_type: string;
+      status: string;
+      result: unknown;
+      error_message: string | null;
+      started_at: Date | null;
+      finished_at: Date | null;
+      created_at: Date;
+      payload: Record<string, unknown>;
+      user_name: string | null;
+    }>(
+      `SELECT jq.id, jq.job_type, jq.status, jq.result, jq.error_message, jq.started_at, jq.finished_at, jq.created_at, jq.payload,
+              u.name AS user_name
+         FROM jobs_queue jq
+         LEFT JOIN users u ON u.id = jq.created_by
+        WHERE jq.is_active = true
+        ORDER BY jq.created_at DESC
+        LIMIT 50`,
+    );
+    res.json({ items: r.rows });
+  } catch (err) {
+    sendHttpErr(res, err, next);
+  }
+});
+
+planningRouter.get('/plan-runs/:id', requireCapability('planning_workspace', 'view'), async (req, res, next) => {
+  try {
+    const r = await query(
+      `SELECT jq.*, u.name AS user_name
+         FROM jobs_queue jq
+         LEFT JOIN users u ON u.id = jq.created_by
+        WHERE jq.id = $1 AND jq.is_active = true`,
+      [req.params.id],
+    );
+    if (!r.rows[0]) { res.status(404).json({ error: { code: 'not_found', message: 'Plan run not found.' } }); return; }
+    res.json({ item: r.rows[0] });
   } catch (err) {
     sendHttpErr(res, err, next);
   }
@@ -1392,19 +1789,29 @@ planningRouter.post('/orders/:orderNo/progress', requireCapability('quantity_upd
       event_time: z.string().optional(),
       qty_done: z.number().min(0).optional(),
       qty_scrap: z.number().min(0).optional(),
+      pause_reason: z.string().max(120).optional().nullable(),
       note: z.string().max(200).optional().nullable(),
     }).safeParse(req.body);
     if (!parsed.success) { res.status(422).json({ error: { code: 'validation_error', message: 'Invalid progress entry.' } }); return; }
 
     await withTransaction(async (client) => {
-      const op = (await client.query<{ status: string }>(`SELECT status FROM operations WHERE id = $1 AND is_active = true`, [parsed.data.operation_id])).rows[0];
+      const op = (await client.query<{ status: string; batch_id: string; order_id: string }>(
+        `SELECT op.status, op.batch_id, o.id AS order_id
+           FROM operations op
+           JOIN batches b ON b.id = op.batch_id
+           JOIN jobs j ON j.id = b.job_id
+           JOIN order_lines ol ON ol.id = j.order_line_id
+           JOIN orders o ON o.id = ol.order_id
+          WHERE op.id = $1 AND op.is_active = true`,
+        [parsed.data.operation_id],
+      )).rows[0];
       if (!op) throw new HttpError(404, 'not_found', 'Operation not found.');
       const allowed: Record<string, string[]> = {
         Started: ['Scheduled', 'Ready'],
         Paused: ['Running'],
         Resumed: ['Paused'],
-        Completed: ['Running'],
-        'Quantity update': ['Running'],
+        Completed: ['Running', 'Paused'],
+        'Quantity update': ['Running', 'Paused'],
       };
       if (!allowed[parsed.data.event]?.includes(op.status)) {
         throw new HttpError(409, 'invalid_status', `Event ${parsed.data.event} is not allowed from status ${op.status}.`);
@@ -1417,9 +1824,13 @@ planningRouter.post('/orders/:orderNo/progress', requireCapability('quantity_upd
             ? 'Completed'
             : op.status;
       await client.query(
-        `INSERT INTO progress_logs (operation_id, event, at, qty_done, qty_scrap, note, created_by, updated_by)
-         VALUES ($1, $2, COALESCE($3::timestamptz, now()), $4, $5, $6, $7, $7)`,
-        [parsed.data.operation_id, parsed.data.event, parsed.data.event_time || null, parsed.data.qty_done ?? 0, parsed.data.qty_scrap ?? 0, parsed.data.note || null, req.user!.id],
+        `INSERT INTO progress_logs (operation_id, batch_id, event, at, employee_id, qty_done, qty_scrap, pause_reason, note, created_by, updated_by)
+         VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()), $5, $6, $7, $8, $9, $10, $10)`,
+        [
+          parsed.data.operation_id, op.batch_id, parsed.data.event, parsed.data.event_time || null,
+          req.user!.employee_id, parsed.data.qty_done ?? 0, parsed.data.qty_scrap ?? 0,
+          parsed.data.pause_reason || null, parsed.data.note || null, req.user!.id,
+        ],
       );
       await client.query(
         `UPDATE operations SET status = $2,
@@ -1430,6 +1841,7 @@ planningRouter.post('/orders/:orderNo/progress', requireCapability('quantity_upd
           WHERE id = $1`,
         [parsed.data.operation_id, nextStatus, parsed.data.event, parsed.data.event_time || null, parsed.data.qty_done ?? null, parsed.data.qty_scrap ?? null, req.user!.id],
       );
+      await syncBatchAndOrderProgressTx(client, op.batch_id, op.order_id, req.user!.id);
       await writeAuditLog({ userId: req.user!.id, entity: 'operation', entityId: parsed.data.operation_id, action: 'Update', after: parsed.data }, client);
       await recalculateLiveSchedule(null, 'progress', client);
     });

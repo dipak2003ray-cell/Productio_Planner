@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Play, Undo2, Redo2, Lock, Unlock, Plus, GitCompare, Upload, Trash2, Bookmark } from 'lucide-react';
-import { apiFetch, deleteSavedViewAndRefresh, listSavedViews } from '../lib/api';
+import { Play, Undo2, Redo2, Lock, Unlock, Plus, GitCompare, Upload, Trash2, Bookmark, ChevronLeft, ChevronRight, Download, Printer, Mail } from 'lucide-react';
+import { apiFetch, deleteSavedViewAndRefresh, downloadWithAuth, listSavedViews } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { VirtualGantt, type GanttBar, type GanttRow } from '../components/VirtualGantt';
 import { OperationDrawer } from '../components/OperationDrawer';
@@ -38,13 +38,34 @@ interface SchedulePayload {
   downtime: Array<{ id: string; machine_id: string; reason: string; start_time: string; end_time: string }>;
 }
 
+interface DayPlanCellOperation {
+  operation_id: string;
+  order_no: string;
+  batch_code: string;
+  item_code: string;
+  item_name: string;
+  op_name: string;
+  step_code: string;
+  status: string;
+  locked: boolean;
+  uom: string;
+  day_target_qty: number;
+  material_status: string;
+  operators: string[];
+  time_range: string;
+}
+
 interface DayPlanPayload {
   dates: string[];
   rows: Array<{
     machine: { id: string; code: string; name: string; group_name: string; is_constraint: boolean };
     cells: Array<{
-      date: string; booked_min: number; available_min: number; load_pct: number; zone: 'green' | 'amber' | 'red';
-      operations: Array<{ operation_id: string; order_no: string; op_name: string; time_range: string; locked: boolean }>;
+      date: string;
+      booked_min: number;
+      available_min: number;
+      load_pct: number;
+      zone: 'green' | 'amber' | 'red';
+      operations: DayPlanCellOperation[];
     }>;
   }>;
 }
@@ -53,16 +74,19 @@ interface ShiftPlanPayload {
   date: string;
   shift_code: string;
   shifts: string[];
+  prev_shift?: { date: string; shift_code: string };
+  next_shift?: { date: string; shift_code: string };
   tiles: {
     machines_in_use: number; operations: number; planned_run_hours: number;
     operators_needed: number; operators_assigned: number; material_short: number; constraint_ops: number;
   };
   cards: Array<{
-    machine: { id: string; code: string; name: string; department_name: string | null; is_constraint: boolean };
+    machine: { id: string; code: string; name: string; department_name: string | null; supervisor_name?: string | null; is_constraint: boolean };
     operations: Array<{
       operation_id: string; order_no: string; batch_code: string; item_name: string; op_name: string;
-      time_in_shift: string; shift_target: number; uom: string; notes: string[];
+      time_in_shift: string; shift_target: number; uom: string; notes: string[]; operators?: string[];
     }>;
+    downtime?: Array<{ id: string; reason: string; start_time: string; end_time: string }>;
   }>;
 }
 
@@ -89,7 +113,21 @@ export function ScheduleBoardPage() {
   const [groupBy, setGroupBy] = useState<GroupBy>('machine');
   const [fromDate, setFromDate] = useState(() => toIstDateOnly(new Date()));
   const [days, setDays] = useState(7);
-  const [shiftCode, setShiftCode] = useState('ALL');
+  const [shiftCode, setShiftCode] = useState('AUTO');
+  const [planDeptId, setPlanDeptId] = useState('');
+  const [shiftConstraintOnly, setShiftConstraintOnly] = useState(false);
+  const [shiftGroupBy, setShiftGroupBy] = useState<'department' | 'supervisor'>('department');
+  const [departments, setDepartments] = useState<Array<{ id: string; code: string; name: string }>>([]);
+  const [dayCellDrawer, setDayCellDrawer] = useState<{
+    machineCode: string;
+    machineName: string;
+    date: string;
+    load_pct: number;
+    booked_min: number;
+    available_min: number;
+    operations: DayPlanCellOperation[];
+  } | null>(null);
+  const [showEmailConfirm, setShowEmailConfirm] = useState(false);
   const [showLinks, setShowLinks] = useState(false);
   const [showUnscheduled, setShowUnscheduled] = useState(false);
   const [scenarios, setScenarios] = useState<ScenarioItem[]>([]);
@@ -138,6 +176,7 @@ export function ScheduleBoardPage() {
     const sid = targetScenarioId || scenarioId;
     const qsBase = new URLSearchParams({ from: fromDate, days: String(days) });
     if (sid) qsBase.set('scenario_id', sid);
+    if (planDeptId) qsBase.set('department_id', planDeptId);
     try {
       if (viewTab === 'gantt') {
         const res = await apiFetch<SchedulePayload>(`/api/schedule?${qsBase}`);
@@ -146,8 +185,10 @@ export function ScheduleBoardPage() {
         const res = await apiFetch<DayPlanPayload>(`/api/schedule/day-plan?${qsBase}`);
         setDayPlan(res);
       } else {
-        const sq = new URLSearchParams({ date: fromDate, shift_code: shiftCode });
+        const sq = new URLSearchParams({ date: fromDate, shift_code: shiftCode, group_by: shiftGroupBy });
         if (sid) sq.set('scenario_id', sid);
+        if (planDeptId) sq.set('department_id', planDeptId);
+        if (shiftConstraintOnly) sq.set('constraint_only', 'true');
         const res = await apiFetch<ShiftPlanPayload>(`/api/schedule/shift-plan?${sq}`);
         setShiftPlan(res);
       }
@@ -159,11 +200,16 @@ export function ScheduleBoardPage() {
   useEffect(() => {
     loadScenarios();
     loadViews();
+    apiFetch<{ items: Array<{ id: string; code: string; name: string }> }>('/api/masters/departments')
+      .then((res) => setDepartments(res.items || []))
+      .catch(() => {
+        // non-blocking
+      });
   }, []);
 
   useEffect(() => {
     loadData();
-  }, [viewTab, fromDate, days, shiftCode, scenarioId]);
+  }, [viewTab, fromDate, days, shiftCode, scenarioId, planDeptId, shiftConstraintOnly, shiftGroupBy]);
 
   const ganttContent = useMemo(() => {
     if (!schedule) return { rows: [] as GanttRow[], bars: [] as GanttBar[], dt: [] as Array<{ id: string; rowId: string; startMs: number; endMs: number; reason: string }> };
@@ -463,10 +509,124 @@ export function ScheduleBoardPage() {
             <option value={28}>4 weeks</option>
           </select>
         ) : (
-          <select value={shiftCode} onChange={(e) => setShiftCode(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
-            <option value="ALL">All shifts</option>
-            {(shiftPlan?.shifts || []).map((sh) => <option key={sh} value={sh}>{sh}</option>)}
+          <div className="flex items-center gap-1">
+            {shiftPlan?.prev_shift && (
+              <button
+                type="button"
+                title="Previous shift"
+                onClick={() => {
+                  setFromDate(shiftPlan.prev_shift!.date);
+                  setShiftCode(shiftPlan.prev_shift!.shift_code);
+                }}
+                className="h-8 px-1.5 border border-[var(--ln)] rounded bg-[var(--sf)] hover:bg-[var(--muted-bg)] cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <select value={shiftCode === 'AUTO' ? (shiftPlan?.shift_code || 'ALL') : shiftCode} onChange={(e) => setShiftCode(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+              <option value="ALL">All shifts</option>
+              {(shiftPlan?.shifts || []).map((sh) => <option key={sh} value={sh}>Shift {sh}</option>)}
+            </select>
+            {shiftPlan?.next_shift && (
+              <button
+                type="button"
+                title="Next shift"
+                onClick={() => {
+                  setFromDate(shiftPlan.next_shift!.date);
+                  setShiftCode(shiftPlan.next_shift!.shift_code);
+                }}
+                className="h-8 px-1.5 border border-[var(--ln)] rounded bg-[var(--sf)] hover:bg-[var(--muted-bg)] cursor-pointer"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {viewTab !== 'gantt' && (
+          <select value={planDeptId} onChange={(e) => setPlanDeptId(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+            <option value="">All departments</option>
+            {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
           </select>
+        )}
+
+        {viewTab === 'day' && (
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                const qs = new URLSearchParams({ from: fromDate, days: String(days), format: 'csv' });
+                if (scenarioId) qs.set('scenario_id', scenarioId);
+                if (planDeptId) qs.set('department_id', planDeptId);
+                downloadWithAuth(`/api/schedule/day-plan?${qs}`, `day-plan-${fromDate}.csv`);
+              }}
+              className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" /> Export CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const qs = new URLSearchParams({ from: fromDate, days: String(days), format: 'pdf' });
+                if (scenarioId) qs.set('scenario_id', scenarioId);
+                if (planDeptId) qs.set('department_id', planDeptId);
+                downloadWithAuth(`/api/schedule/day-plan?${qs}`, `day-plan-${fromDate}.pdf`);
+              }}
+              className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" /> Print
+            </button>
+          </>
+        )}
+
+        {viewTab === 'shift' && (
+          <>
+            <label className="inline-flex items-center gap-1 cursor-pointer">
+              <input type="checkbox" checked={shiftConstraintOnly} onChange={(e) => setShiftConstraintOnly(e.target.checked)} />
+              Constraint only
+            </label>
+            <select value={shiftGroupBy} onChange={(e) => setShiftGroupBy(e.target.value as 'department' | 'supervisor')} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
+              <option value="department">Group: Department</option>
+              <option value="supervisor">Group: Supervisor</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => {
+                const effShift = shiftCode === 'AUTO' ? (shiftPlan?.shift_code || 'ALL') : shiftCode;
+                const sq = new URLSearchParams({ date: fromDate, shift_code: effShift, group_by: shiftGroupBy, format: 'csv' });
+                if (scenarioId) sq.set('scenario_id', scenarioId);
+                if (planDeptId) sq.set('department_id', planDeptId);
+                if (shiftConstraintOnly) sq.set('constraint_only', 'true');
+                downloadWithAuth(`/api/schedule/shift-plan?${sq}`, `shift-plan-${fromDate}-${effShift}.csv`);
+              }}
+              className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" /> Export CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const effShift = shiftCode === 'AUTO' ? (shiftPlan?.shift_code || 'ALL') : shiftCode;
+                const sq = new URLSearchParams({ date: fromDate, shift_code: effShift, group_by: shiftGroupBy, format: 'pdf' });
+                if (scenarioId) sq.set('scenario_id', scenarioId);
+                if (planDeptId) sq.set('department_id', planDeptId);
+                if (shiftConstraintOnly) sq.set('constraint_only', 'true');
+                downloadWithAuth(`/api/schedule/shift-plan?${sq}`, `shift-plan-${fromDate}-${effShift}.pdf`);
+              }}
+              className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" /> Print
+            </button>
+            {canEdit('shift_plan') && (
+              <button
+                type="button"
+                onClick={() => setShowEmailConfirm(true)}
+                className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Mail className="w-3.5 h-3.5" /> Email to supervisors
+              </button>
+            )}
+          </>
         )}
 
         {viewTab === 'gantt' && (
@@ -626,7 +786,21 @@ export function ScheduleBoardPage() {
                     {r.cells.map((c) => {
                       const z = loadZone(c.load_pct);
                       return (
-                        <td key={c.date} className="px-2 py-1.5 align-top min-w-[120px] border-r border-[var(--ln)]/40">
+                        <td
+                          key={c.date}
+                          onClick={() =>
+                            setDayCellDrawer({
+                              machineCode: r.machine.code,
+                              machineName: r.machine.name,
+                              date: c.date,
+                              load_pct: c.load_pct,
+                              booked_min: c.booked_min,
+                              available_min: c.available_min,
+                              operations: c.operations,
+                            })
+                          }
+                          className="px-2 py-1.5 align-top min-w-[120px] border-r border-[var(--ln)]/40 hover:bg-[var(--sf-2)] cursor-pointer"
+                        >
                           <div className={`text-[11px] font-semibold tabular-nums ${z === 'red' ? 'text-[var(--bad)]' : z === 'amber' ? 'text-[var(--warn)]' : 'text-[var(--ok)]'}`}>
                             {c.load_pct}% ({c.booked_min}/{c.available_min}m)
                           </div>
@@ -634,7 +808,10 @@ export function ScheduleBoardPage() {
                             <button
                               key={o.operation_id}
                               type="button"
-                              onClick={() => setDrawerOpId(o.operation_id)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setDrawerOpId(o.operation_id);
+                              }}
                               className="block w-full text-left text-[10px] truncate mt-0.5 px-1 py-0.5 bg-[var(--sf-2)] rounded hover:bg-[var(--muted-bg)] cursor-pointer"
                             >
                               {o.order_no} · {o.op_name}
@@ -671,26 +848,41 @@ export function ScheduleBoardPage() {
             ))}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            {shiftPlan.cards.filter((c) => c.operations.length > 0).length === 0 ? (
+            {shiftPlan.cards.filter((c) => c.operations.length > 0 || (c.downtime && c.downtime.length > 0)).length === 0 ? (
               <div className="col-span-full p-8 bg-[var(--sf)] border border-[var(--ln)] rounded-md text-center text-[var(--mu)]">
                 No operations scheduled in this shift window.
               </div>
             ) : (
-              shiftPlan.cards.filter((c) => c.operations.length > 0).map((card) => (
+              shiftPlan.cards.filter((c) => c.operations.length > 0 || (c.downtime && c.downtime.length > 0)).map((card) => (
                 <div key={card.machine.id} className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
                   <div className="flex items-center justify-between border-b border-[var(--ln)] pb-1.5 mb-2">
-                    <span className="font-num font-bold">{card.machine.code} — {card.machine.name}</span>
+                    <div>
+                      <span className="font-num font-bold">{card.machine.code} — {card.machine.name}</span>
+                      <span className="text-[11px] text-[var(--mu)] ml-2">
+                        {card.machine.department_name || 'Unassigned'}{card.machine.supervisor_name ? ` · ${card.machine.supervisor_name}` : ''}
+                      </span>
+                    </div>
                     {card.machine.is_constraint && <span className="px-1.5 py-0.5 text-[10px] font-semibold bg-[var(--warn-bg)] text-[var(--warn)] rounded">Constraint</span>}
                   </div>
+                  {card.downtime && card.downtime.length > 0 && (
+                    <div className="mb-2 space-y-1">
+                      {card.downtime.map((d) => (
+                        <div key={d.id} className="px-2 py-1 rounded bg-[var(--bad-bg)] text-[var(--bad)] text-[11px]">
+                          Downtime: {d.reason}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <ul className="divide-y divide-[var(--ln)]/60">
                     {card.operations.map((o) => (
                       <li key={o.operation_id} className="py-1.5 cursor-pointer hover:bg-[var(--sf-2)] px-1 rounded" onClick={() => setDrawerOpId(o.operation_id)}>
                         <div className="flex justify-between">
-                          <span className="font-medium">{o.order_no} · {o.op_name}</span>
+                          <span className="font-medium">{o.order_no} ({o.batch_code}) · {o.op_name}</span>
                           <span className="tabular-nums text-[var(--mu)]">{o.time_in_shift}</span>
                         </div>
-                        <div className="flex justify-between text-[11px] text-[var(--mu)] mt-0.5">
+                        <div className="flex flex-wrap justify-between gap-2 text-[11px] text-[var(--mu)] mt-0.5">
                           <span>Target: <strong className="text-[var(--ink)]">{o.shift_target} {o.uom}</strong></span>
+                          {o.operators && o.operators.length > 0 && <span>Ops: {o.operators.join(', ')}</span>}
                           {o.notes.length > 0 && <span className="text-[var(--warn)]">{o.notes.join(' · ')}</span>}
                         </div>
                       </li>
@@ -758,6 +950,89 @@ export function ScheduleBoardPage() {
             )}
           </div>
         )}
+      </Drawer>
+      {/* 520px Day Drawer (Section 27.4) */}
+      <Drawer
+        open={Boolean(dayCellDrawer)}
+        title={dayCellDrawer ? `${dayCellDrawer.machineCode} (${dayCellDrawer.machineName}) · ${dayCellDrawer.date}` : 'Day Plan'}
+        widthClass="max-w-[520px]"
+        onClose={() => setDayCellDrawer(null)}
+      >
+        {dayCellDrawer && (
+          <div className="flex flex-col gap-3 text-xs">
+            <div className="text-[var(--mu)]">
+              Load: <strong className="text-[var(--ink)]">{dayCellDrawer.load_pct}%</strong> ({dayCellDrawer.booked_min}/{dayCellDrawer.available_min} min)
+            </div>
+            {dayCellDrawer.operations.length === 0 ? (
+              <div className="p-4 text-center text-[var(--mu)] border border-[var(--ln)] rounded">No operations scheduled on this day.</div>
+            ) : (
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="bg-[var(--sf-2)] border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                    <th className="px-2 py-1.5">Time</th>
+                    <th className="px-2 py-1.5">Order / Batch</th>
+                    <th className="px-2 py-1.5">Operation</th>
+                    <th className="px-2 py-1.5">Operators</th>
+                    <th className="px-2 py-1.5 text-right">Target</th>
+                    <th className="px-2 py-1.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dayCellDrawer.operations.map((o) => (
+                    <tr
+                      key={o.operation_id}
+                      onClick={() => {
+                        setDayCellDrawer(null);
+                        setDrawerOpId(o.operation_id);
+                      }}
+                      className="border-b border-[var(--ln)]/60 hover:bg-[var(--sf-2)] cursor-pointer"
+                    >
+                      <td className="px-2 py-1.5 tabular-nums whitespace-nowrap">{o.time_range}</td>
+                      <td className="px-2 py-1.5 font-num">{o.order_no} · {o.batch_code}</td>
+                      <td className="px-2 py-1.5">
+                        <div>{o.step_code} {o.op_name}</div>
+                        <div className="text-[10px] text-[var(--mu)]">{o.item_name} · Mat: {o.material_status}</div>
+                      </td>
+                      <td className="px-2 py-1.5">{o.operators.length > 0 ? o.operators.join(', ') : '—'}</td>
+                      <td className="px-2 py-1.5 text-right tabular-nums">{o.day_target_qty} {o.uom}</td>
+                      <td className="px-2 py-1.5">{o.status}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+      </Drawer>
+
+      {/* Email Shift Plan Confirmation */}
+      <Drawer open={showEmailConfirm} title="Email shift plan to supervisors" widthClass="max-w-sm" onClose={() => setShowEmailConfirm(false)}>
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0 text-[var(--mu)]">
+            Send shift plan for <strong>{shiftPlan?.date || fromDate}</strong> (<strong>{shiftPlan?.shift_code || shiftCode}</strong>) to active department supervisors?
+          </p>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setShowEmailConfirm(false)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  const res = await apiFetch<{ toast: string }>('/api/schedule/shift-plan/email', {
+                    method: 'POST',
+                    body: JSON.stringify({ date: shiftPlan?.date || fromDate, shift_code: shiftPlan?.shift_code || shiftCode }),
+                  });
+                  setShowEmailConfirm(false);
+                  showToast(res.toast);
+                } catch (err) {
+                  showToast(err instanceof Error ? err.message : 'Unable to send shift plan emails.', 'error');
+                }
+              }}
+              className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer"
+            >
+              Send emails
+            </button>
+          </div>
+        </div>
       </Drawer>
     </div>
   );

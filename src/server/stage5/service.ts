@@ -1120,8 +1120,171 @@ export async function runAlertEvaluator(
     }
   }
 
+  // A07: Operation running longer than planned_minutes
+  const overrunRes = await runner.query<{
+    id: string;
+    name: string;
+    actual_start: Date;
+    planned_minutes: number;
+    machine_id: string | null;
+    machine_name: string | null;
+    order_id: string;
+    job_id: string;
+  }>(
+    `SELECT op.id, op.name, op.actual_start, op.planned_minutes, os.machine_id,
+            COALESCE(m.name, mg.name) AS machine_name, o.id AS order_id, j.id AS job_id
+       FROM operations op
+       JOIN batches b ON b.id = op.batch_id
+       JOIN jobs j ON j.id = b.job_id
+       JOIN order_lines ol ON ol.id = j.order_line_id
+       JOIN orders o ON o.id = ol.order_id
+       JOIN machine_groups mg ON mg.id = op.machine_group_id
+       LEFT JOIN operation_schedules os ON os.operation_id = op.id AND os.scenario_id = $1 AND os.is_active = true
+       LEFT JOIN machines m ON m.id = os.machine_id
+      WHERE op.is_active = true AND op.status = 'Running' AND op.actual_start IS NOT NULL AND op.planned_minutes > 0`,
+    [liveScenarioId],
+  );
+  for (const ov of overrunRes.rows) {
+    const elapsedMin = Math.round((now.getTime() - new Date(ov.actual_start).getTime()) / 60_000);
+    if (elapsedMin > ov.planned_minutes) {
+      const pct = Math.max(1, Math.round(((elapsedMin - ov.planned_minutes) / Math.max(1, ov.planned_minutes)) * 100));
+      desired.push({
+        alert_type: 'A07',
+        entity_key: `op_overrun:${ov.id}`,
+        severity: 'Warning',
+        message: ALERT_MESSAGES.A07(ov.name, ov.machine_name || 'Machine', pct),
+        order_id: ov.order_id,
+        job_id: ov.job_id,
+        machine_id: ov.machine_id,
+        operation_id: ov.id,
+      });
+    }
+  }
+
+  // A10: Order line completed waiting for despatch > despatch_prep_days
+  const despPrepDays = numSetting(settings, 'despatch_prep_days', 2);
+  const waitDespRes = await runner.query<{
+    order_line_id: string;
+    order_id: string;
+    order_no: string;
+    line_no: number;
+    completed_at: Date;
+  }>(
+    `SELECT ol.id AS order_line_id, o.id AS order_id, o.order_no, ol.line_no,
+            MAX(op.actual_end) AS completed_at
+       FROM order_lines ol
+       JOIN orders o ON o.id = ol.order_id
+       JOIN jobs j ON j.order_line_id = ol.id AND j.is_active = true
+       JOIN batches b ON b.job_id = j.id AND b.is_active = true AND b.status <> 'Cancelled'
+       JOIN operations op ON op.batch_id = b.id AND op.is_active = true AND op.status <> 'Cancelled'
+      WHERE ol.is_active = true AND o.is_active = true
+        AND o.status NOT IN ('Cancelled', 'Closed', 'Despatched', 'Draft')
+      GROUP BY ol.id, o.id, o.order_no, ol.line_no
+     HAVING BOOL_AND(op.status = 'Completed')
+        AND COALESCE((SELECT SUM(dl.qty) FROM despatch_lines dl JOIN despatches d ON d.id = dl.despatch_id
+                       WHERE dl.order_line_id = ol.id AND dl.is_active = true AND d.is_active = true), 0) < MIN(ol.qty)
+        AND MAX(op.actual_end) IS NOT NULL`,
+  );
+  for (const w of waitDespRes.rows) {
+    const waitDays = Math.floor((now.getTime() - new Date(w.completed_at).getTime()) / 86_400_000);
+    if (waitDays > despPrepDays) {
+      desired.push({
+        alert_type: 'A10',
+        entity_key: `wait_desp:${w.order_line_id}`,
+        severity: 'Warning',
+        message: ALERT_MESSAGES.A10(w.order_no, w.line_no, waitDays),
+        order_id: w.order_id,
+      });
+    }
+  }
+
+  // A11: Material issued for unstarted batch > 3 days
+  const idleMatRes = await runner.query<{
+    id: string;
+    qty: string;
+    uom: string;
+    item_id: string;
+    item_name: string;
+    job_id: string;
+    job_no: string;
+    batch_id: string;
+    order_id: string;
+    issued_at: Date;
+  }>(
+    `SELECT mi.id, mi.qty, i.uom, mi.rm_item_id AS item_id, i.name AS item_name,
+            mi.job_id, j.job_no, mi.batch_id, o.id AS order_id, mi.issued_at
+       FROM material_issues mi
+       JOIN items i ON i.id = mi.rm_item_id
+       JOIN jobs j ON j.id = mi.job_id
+       JOIN order_lines ol ON ol.id = j.order_line_id
+       JOIN orders o ON o.id = ol.order_id
+      WHERE mi.is_active = true AND mi.is_return = false AND mi.qty > 0
+        AND o.is_active = true AND o.status NOT IN ('Cancelled', 'Closed', 'Despatched')
+        AND mi.issued_at <= $1::timestamptz - interval '3 days'
+        AND NOT EXISTS (
+          SELECT 1 FROM operations op WHERE op.batch_id = mi.batch_id AND op.is_active = true AND op.actual_start IS NOT NULL
+        )`,
+    [now.toISOString()],
+  );
+  for (const im of idleMatRes.rows) {
+    const days = Math.max(3, Math.floor((now.getTime() - new Date(im.issued_at).getTime()) / 86_400_000));
+    desired.push({
+      alert_type: 'A11',
+      entity_key: `idle_mat:${im.id}`,
+      severity: 'Warning',
+      message: ALERT_MESSAGES.A11(Number(im.qty), im.uom, im.item_name, im.job_no, days),
+      order_id: im.order_id,
+      job_id: im.job_id,
+      batch_id: im.batch_id,
+      item_id: im.item_id,
+    });
+  }
+
+  // A20: Missing End-of-Shift quantity update on running OVERLAP step
+  const progressFreq = String(settings.progress_entry_frequency || 'End of each shift');
+  if (progressFreq === 'End of each shift' && liveScenarioId) {
+    const ovMissRes = await runner.query<{
+      op_id: string;
+      step_name: string;
+      batch_code: string;
+      batch_id: string;
+      order_id: string;
+      planned_start: Date;
+    }>(
+      `SELECT DISTINCT op.id AS op_id, op.name AS step_name, b.batch_code, b.id AS batch_id, o.id AS order_id, os.planned_start
+         FROM operations op
+         JOIN operation_links olk ON olk.predecessor_operation_id = op.id AND olk.is_active = true AND olk.link_type = 'OVERLAP'
+         JOIN operation_schedules os ON os.operation_id = op.id AND os.scenario_id = $1 AND os.is_active = true
+         JOIN batches b ON b.id = op.batch_id
+         JOIN jobs j ON j.id = b.job_id
+         JOIN order_lines ol ON ol.id = j.order_line_id
+         JOIN orders o ON o.id = ol.order_id
+        WHERE op.is_active = true AND op.status = 'Running'
+          AND os.planned_start <= $2::timestamptz - interval '8 hours'
+          AND NOT EXISTS (
+            SELECT 1 FROM progress_logs pl
+             WHERE pl.operation_id = op.id AND pl.is_active = true
+               AND pl.event IN ('Quantity update', 'Completed')
+               AND pl.at >= $2::timestamptz - interval '8 hours'
+          )`,
+      [liveScenarioId, now.toISOString()],
+    );
+    const shiftEndStr = formatIstDateTimeShort(now);
+    for (const om of ovMissRes.rows) {
+      desired.push({
+        alert_type: 'A20',
+        entity_key: `ov_shift:${om.op_id}`,
+        severity: 'Warning',
+        message: ALERT_MESSAGES.A20(om.step_name, om.batch_code, shiftEndStr),
+        order_id: om.order_id,
+        batch_id: om.batch_id,
+        operation_id: om.op_id,
+      });
+    }
+  }
+
   // Upsert desired alerts & resolve stale auto-managed ones
-  const managedTypes = ['A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A12', 'A16', 'A17', 'A18', 'A23'];
+  const managedTypes = ['A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07', 'A10', 'A11', 'A12', 'A16', 'A17', 'A18', 'A20', 'A23'];
   const activeKeys = new Set<string>();
   let raised = 0;
 

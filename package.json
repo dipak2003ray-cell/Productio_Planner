@@ -13,6 +13,8 @@
     "test:stage2": "tsx --test tests/stage2.engine.test.ts",
     "test:stage3": "tsx --test tests/stage3.orders.test.ts",
     "test:stage4": "tsx --test tests/stage4.planning.test.ts",
+    "test:stage5": "tsx --test tests/stage5.control.test.ts",
+    "test:stage6": "tsx --test tests/stage6.floor_money.test.ts",
     "test:api-smoke": "tsx --test tests/api.smoke.db.test.ts"
   },
   "dependencies": {

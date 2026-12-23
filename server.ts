@@ -4,11 +4,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './src/server/app.js';
-import { isDatabaseConfigured } from './src/server/db/pool.js';
+import { isDatabaseConfigured, query } from './src/server/db/pool.js';
 import { runMigrations } from './src/server/db/migrate.js';
 import { ensureEnvAdminUser } from './src/server/auth/routes.js';
 import { runHoldAutoExpiryJob, runHoldEndingSoonAlertJob } from './src/server/orders/service.js';
 import { startPlanningJobWorker } from './src/server/planning/queue.js';
+import { runAlertEvaluator } from './src/server/stage5/service.js';
+import { runDailyCapitalSnapshotJob } from './src/server/stage6/service.js';
+import { toIstDateOnly } from './src/shared/orders.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,6 +39,25 @@ async function startServer() {
       };
       setTimeout(runHoldChecks, 15_000).unref();
       setInterval(runHoldChecks, 15 * 60_000).unref();
+
+      let lastCapitalSnapIstDate = '';
+      const runPeriodicStage6Jobs = async () => {
+        try {
+          await runAlertEvaluator({ query });
+          const nowIst = new Date(Date.now() + 330 * 60_000);
+          const istDate = toIstDateOnly(new Date());
+          const istMinOfDay = nowIst.getUTCHours() * 60 + nowIst.getUTCMinutes();
+          if (istMinOfDay >= 30 && lastCapitalSnapIstDate !== istDate) {
+            lastCapitalSnapIstDate = istDate;
+            await runDailyCapitalSnapshotJob();
+          }
+        } catch (err) {
+          console.error(JSON.stringify({ level: 'error', msg: 'Stage 6 periodic job failed', detail: err instanceof Error ? err.message : String(err) }));
+        }
+      };
+      setTimeout(runPeriodicStage6Jobs, 20_000).unref();
+      setInterval(runPeriodicStage6Jobs, 10 * 60_000).unref();
+
       const stopPlanningWorker = startPlanningJobWorker(2_000);
       const shutdownWorker = () => {
         void stopPlanningWorker().catch(() => {});

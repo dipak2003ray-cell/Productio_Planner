@@ -5,6 +5,7 @@ import {
   CalendarDays, Sliders, FileText, Boxes, Users, ClipboardList,
   Settings, ShieldCheck, Upload, Database, GitBranch, Layers,
   Factory, Clock, Building2, UserCheck, Package, AlertTriangle, Kanban, Gauge, Repeat,
+  BarChart3, Smartphone,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
@@ -36,6 +37,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [pwForm, setPwForm] = useState({ current_password: '', new_password: '' });
   const [pwError, setPwError] = useState('');
 
+  const isFloorRoute = location.pathname.startsWith('/floor');
   const collapsed = Boolean(user?.menu_collapsed);
 
   useEffect(() => {
@@ -265,22 +267,30 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </div>
       </header>
 
-      {/* Responsive warning for planning screens below 1024px (Section 19) */}
-      <div className="lg:hidden bg-[var(--warn-bg)] text-[var(--warn)] px-4 py-2 text-xs font-medium border-b border-[var(--ln)] flex items-center gap-2">
-        <AlertTriangle className="w-4 h-4 shrink-0" />
-        Use a larger screen for planning.
-      </div>
+      {/* Responsive warning for planning screens below 1024px (Section 19), never shown on mobile /floor */}
+      {!isFloorRoute && user?.role !== 'Operator' && (
+        <div className="lg:hidden bg-[var(--warn-bg)] text-[var(--warn)] px-4 py-2 text-xs font-medium border-b border-[var(--ln)] flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          Use a larger screen for planning.
+        </div>
+      )}
 
       {/* Body */}
       <div className="flex-1 flex overflow-hidden">
-        {/* Left navigation menu (240px or 64px, Section 6.1) */}
+        {/* Left navigation menu (240px or 64px, Section 6.1), collapsed/hidden on mobile /floor */}
         <aside
-          className={`${collapsed ? 'w-16' : 'w-60'} bg-[var(--sf)] border-r border-[var(--ln)] overflow-y-auto shrink-0 py-2 px-2 flex flex-col gap-0.5 transition-[width] duration-150`}
+          className={`${collapsed ? 'w-16' : 'w-60'} ${isFloorRoute ? 'hidden md:flex' : 'flex'} bg-[var(--sf)] border-r border-[var(--ln)] overflow-y-auto shrink-0 py-2 px-2 flex-col gap-0.5 transition-[width] duration-150`}
         >
           {canView('dashboard') && (
             <Link to="/" className={navLinkClass('/')} title="Dashboard">
               <LayoutDashboard className="w-4 h-4 shrink-0" />
               {!collapsed && <span>Dashboard</span>}
+            </Link>
+          )}
+          {canView('operator_floor') && (
+            <Link to="/floor" className={navLinkClass('/floor')} title="Operator Floor">
+              <Smartphone className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>My Jobs (Floor)</span>}
             </Link>
           )}
           {canView('planning_workspace') && (
@@ -322,7 +332,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {canView('constraint_view') && (
             <Link to="/constraint" className={navLinkClass('/constraint')} title="Constraint & Buffers">
               <Gauge className="w-4 h-4 shrink-0" />
-              {!collapsed && <span>Constraint & Buffers</span>}
+              {!collapsed && <span>Constraint &amp; Buffers</span>}
+            </Link>
+          )}
+          {canView('metrics') && (
+            <Link to="/metrics" className={navLinkClass('/metrics')} title="Metrics">
+              <BarChart3 className="w-4 h-4 shrink-0" />
+              {!collapsed && <span>Metrics</span>}
             </Link>
           )}
           {canView('planning_workspace') && (
@@ -449,7 +465,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               <div className="mt-1 flex items-center gap-1.5">
                 <Sliders className="w-3 h-3" />
-                <span>Stage 5 · Materials, People & Constraint</span>
+                <span>Stage 6 · Shop Floor &amp; Money</span>
               </div>
             </div>
           )}

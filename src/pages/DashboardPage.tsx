@@ -1,98 +1,414 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { Truck, CheckCircle2, AlertTriangle, PackagePlus } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
-
-interface SetupCounts {
-  divisions: number;
-  departments: number;
-  calendars: number;
-  skills: number;
-  machines: number;
-  items: number;
-  customers: number;
-  stock: number;
-}
+import { formatInrPaise } from '../shared/metrics';
+import { toIstDateOnly } from '../shared/orders';
+import { DespatchModal } from '../components/DespatchModal';
+import type { DashboardResponse, DueForDespatchBatchRow } from '../shared/apiTypes';
 
 export function DashboardPage() {
-  const { canView } = useAuth();
-  const [counts, setCounts] = useState<SetupCounts | null>(null);
+  const { canView, canEdit, showToast } = useAuth();
+  const [period, setPeriod] = useState<'7d' | '30d' | '90d' | 'month' | 'fy'>('30d');
+  const [data, setData] = useState<DashboardResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [despatchModalTarget, setDespatchModalTarget] = useState<{
+    orderNo: string;
+    batches: DueForDespatchBatchRow[];
+  } | null>(null);
+
+  const canCapital = canView('capital');
+  const canCreatePr = canEdit('purchase_request');
+  const canDespatch = canEdit('record_despatch');
+  const canAckAlerts = canEdit('alerts');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await apiFetch<DashboardResponse>(`/api/dashboard?period=${encodeURIComponent(period)}`);
+      setData(res);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to load dashboard.', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [period, showToast]);
 
   useEffect(() => {
-    Promise.all([
-      canView('masters_commercial') ? apiFetch<{ items: unknown[] }>('/api/masters/divisions').then((r) => r.items.length).catch(() => 0) : Promise.resolve(0),
-      canView('masters_templates') ? apiFetch<{ items: unknown[] }>('/api/masters/departments').then((r) => r.items.length).catch(() => 0) : Promise.resolve(0),
-      canView('masters_plant') ? apiFetch<{ items: unknown[] }>('/api/masters/calendars').then((r) => r.items.length).catch(() => 0) : Promise.resolve(0),
-      canView('masters_plant') ? apiFetch<{ items: unknown[] }>('/api/masters/skills').then((r) => r.items.length).catch(() => 0) : Promise.resolve(0),
-      canView('masters_plant') ? apiFetch<{ items: unknown[] }>('/api/masters/machines').then((r) => r.items.length).catch(() => 0) : Promise.resolve(0),
-      canView('masters_commercial') ? apiFetch<{ items: unknown[] }>('/api/masters/items').then((r) => r.items.length).catch(() => 0) : Promise.resolve(0),
-      canView('masters_commercial') ? apiFetch<{ items: unknown[] }>('/api/masters/customers').then((r) => r.items.length).catch(() => 0) : Promise.resolve(0),
-      canView('materials') ? apiFetch<{ balances: unknown[] }>('/api/masters/stock').then((r) => r.balances.length).catch(() => 0) : Promise.resolve(0),
-    ]).then(([divisions, departments, calendars, skills, machines, items, customers, stock]) => {
-      setCounts({ divisions, departments, calendars, skills, machines, items, customers, stock });
-    });
-  }, [canView]);
+    load();
+  }, [load]);
 
-  const checklist = [
-    { level: 1, title: 'Divisions, departments, calendars, skills and pool headcount', count: counts ? `${counts.divisions} divisions · ${counts.departments} departments · ${counts.calendars} calendars · ${counts.skills} skills` : '—', to: '/masters/divisions' },
-    { level: 2, title: 'Machine groups, machines and planned downtime', count: counts ? `${counts.machines} machines` : '—', to: '/masters/machines' },
-    { level: 3, title: 'Items (finished goods, semi-finished, raw materials)', count: counts ? `${counts.items} items` : '—', to: '/masters/items' },
-    { level: 4, title: 'Routings (steps, links, crew) and stage-wise BOMs', count: 'Open item or routing master', to: '/masters/routings' },
-    { level: 5, title: 'Customers and price lists', count: counts ? `${counts.customers} customers` : '—', to: '/masters/customers' },
-    { level: 6, title: 'Stock balances and open purchase orders', count: counts ? `${counts.stock} stock rows` : '—', to: '/masters/stock' },
-    { level: 7, title: 'Open orders and lines', count: 'Available in Stage 3', to: '/import' },
-    { level: 8, title: 'Work in progress (cut-over snapshot)', count: 'Available in Stage 6', to: '/import' },
-    { level: 9, title: 'Committed load per machine group', count: 'Manage under Machines', to: '/masters/machines' },
-  ];
+  const handleRequestPurchase = async (itemId: string, qty: number, neededBy: string | null, reason: string) => {
+    try {
+      const needByDate = neededBy ? neededBy.slice(0, 10) : toIstDateOnly(new Date());
+      const res = await apiFetch<{ request_no: string }>('/api/materials/purchase-requests', {
+        method: 'POST',
+        body: JSON.stringify({ item_id: itemId, qty: Math.max(1, qty), need_by: needByDate, reason }),
+      });
+      showToast(`Purchase request ${res.request_no} created.`);
+      await load();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to create purchase request.', 'error');
+    }
+  };
+
+  const handleAcknowledgeAlert = async (alertId: string) => {
+    try {
+      await apiFetch(`/api/alerts/${encodeURIComponent(alertId)}/acknowledge`, { method: 'POST' });
+      showToast('Alert acknowledged.');
+      await load();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to acknowledge alert.', 'error');
+    }
+  };
+
+  const openDespatchForOrder = async (orderNo: string) => {
+    try {
+      const ctx = await apiFetch<{ batches: DueForDespatchBatchRow[] }>(
+        `/api/orders/${encodeURIComponent(orderNo)}/despatches`,
+      );
+      setDespatchModalTarget({ orderNo, batches: ctx.batches || [] });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to load order batches.', 'error');
+    }
+  };
+
+  const loadStripColor = (pct: number) => {
+    if (pct > 90) return 'border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)]';
+    if (pct >= 70) return 'border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)]';
+    return 'border-[var(--ln)] bg-[var(--sf-2)] text-[var(--ok)]';
+  };
 
   return (
-    <div className="max-w-5xl space-y-4">
-      <div className="flex items-center justify-between gap-4">
+    <div className="max-w-7xl space-y-4 text-xs">
+      {/* Header & Period selector (Section 13.1) */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-base font-bold m-0">Plant Setup &amp; Dashboard</h1>
-          <p className="text-xs text-[var(--mu)] mt-0.5 mb-0">
-            Fresh installations start completely empty. Load master data in the order below using Excel templates or manual entry.
+          <h1 className="text-base font-bold m-0">Plant Dashboard</h1>
+          <p className="text-[var(--mu)] m-0 mt-0.5">
+            {data ? `Window: ${data.from} to ${data.to}` : 'Live production, material, despatch, and financial overview.'}
           </p>
         </div>
-        {canView('masters_plant') && (
-          <Link
-            to="/import"
-            className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] text-xs font-semibold whitespace-nowrap shrink-0"
-          >
-            Download templates &amp; import
-          </Link>
-        )}
+        <div className="flex items-center gap-1 bg-[var(--sf)] border border-[var(--ln)] rounded p-1">
+          {([
+            ['7d', '7d'],
+            ['30d', '30d'],
+            ['90d', '90d'],
+            ['month', 'This month'],
+            ['fy', 'This FY'],
+          ] as const).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setPeriod(key)}
+              className={`px-2.5 py-1 rounded cursor-pointer ${
+                period === key ? 'bg-[var(--ac)] text-[var(--ac-ink)] font-semibold' : 'text-[var(--mu)] hover:bg-[var(--muted-bg)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
-        <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] text-xs font-semibold">
-          Data migration order (Section 17.7)
+      {/* First-run / Empty plant banner (17.7) */}
+      {data?.is_empty_plant && (
+        <div className="bg-[var(--sf)] border border-[var(--ac)] rounded-md p-3 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="font-semibold">Fresh installation — no plant data loaded yet</div>
+            <div className="text-[var(--mu)] mt-0.5">
+              Start by loading divisions, departments, calendars, machines, items, customers, and open orders.
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {canView('masters_plant') && (
+              <>
+                <Link to="/masters/divisions" className="px-3 py-1.5 border border-[var(--ln)] rounded bg-[var(--sf)] hover:bg-[var(--muted-bg)] font-medium">
+                  Set up masters
+                </Link>
+                <Link to="/import" className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold">
+                  Import Excel templates
+                </Link>
+              </>
+            )}
+          </div>
         </div>
-        <table className="pp-table">
-          <thead>
-            <tr>
-              <th className="w-16">Level</th>
-              <th>Master data</th>
-              <th>Current records</th>
-              <th className="w-28 text-right">Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {checklist.map((item) => (
-              <tr key={item.level}>
-                <td className="num font-semibold">{item.level}</td>
-                <td>{item.title}</td>
-                <td className="text-[var(--mu)] tabular-nums">{item.count}</td>
-                <td className="text-right">
-                  <Link to={item.to} className="text-[var(--ac)] hover:underline text-xs font-medium">
-                    Open
+      )}
+
+      {loading && !data ? (
+        <div className="p-8 text-center text-[var(--mu)] bg-[var(--sf)] border border-[var(--ln)] rounded-md">Loading dashboard...</div>
+      ) : data && (
+        <>
+          {/* 8 Metric Tiles (Section 13.1) */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+            <Link to="/orders/list" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+              <div className="text-[var(--mu)]">Open orders</div>
+              <div className="text-xl font-bold tabular-nums mt-1">{data.tiles.open_orders}</div>
+            </Link>
+
+            <Link to="/orders/list?health=Late" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+              <div className="text-[var(--mu)]">Late orders</div>
+              <div className={`text-xl font-bold tabular-nums mt-1 ${data.tiles.late_orders > 0 ? 'text-[var(--bad)]' : ''}`}>
+                {data.tiles.late_orders}
+              </div>
+            </Link>
+
+            <Link to="/orders/list?health=At+risk" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+              <div className="text-[var(--mu)]">At-risk orders</div>
+              <div className={`text-xl font-bold tabular-nums mt-1 ${data.tiles.at_risk_orders > 0 ? 'text-[var(--warn)]' : ''}`}>
+                {data.tiles.at_risk_orders}
+              </div>
+            </Link>
+
+            <Link to="/materials?tab=shortages" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+              <div className="text-[var(--mu)]">Material short jobs</div>
+              <div className={`text-xl font-bold tabular-nums mt-1 ${data.tiles.material_short_jobs > 0 ? 'text-[var(--bad)]' : ''}`}>
+                {data.tiles.material_short_jobs}
+              </div>
+            </Link>
+
+            <Link to="/schedule" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+              <div className="text-[var(--mu)]">Machine load next 7d</div>
+              <div className="text-xl font-bold tabular-nums mt-1">{data.tiles.machine_load_7d_pct}%</div>
+            </Link>
+
+            <Link to="/metrics?tab=lead-time" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+              <div className="text-[var(--mu)]">Avg order-to-despatch</div>
+              <div className="text-xl font-bold tabular-nums mt-1">
+                {data.tiles.avg_otd_days !== null ? `${data.tiles.avg_otd_days} d` : '—'}
+              </div>
+            </Link>
+
+            {canCapital && data.tiles.avg_capital_blocked_paise !== null && (
+              <Link to="/metrics?tab=capital" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+                <div className="text-[var(--mu)]">Avg capital blocked</div>
+                <div className="text-xl font-bold tabular-nums mt-1">
+                  {formatInrPaise(data.tiles.avg_capital_blocked_paise, { lakhsAbove1L: true })}
+                </div>
+              </Link>
+            )}
+
+            <Link to="/metrics?tab=delivery" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+              <div className="text-[var(--mu)]">On-time delivery</div>
+              <div className="text-xl font-bold tabular-nums mt-1">
+                {data.tiles.on_time_pct !== null ? `${data.tiles.on_time_pct}%` : '—'}
+              </div>
+            </Link>
+          </div>
+
+          {/* Machine Load Strip (Section 13.1) */}
+          <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
+            <div className="flex items-center justify-between mb-2">
+              <span className="font-semibold">Machine Load (Next 7 days)</span>
+              <Link to="/schedule" className="text-[var(--ac)] hover:underline">Open schedule board</Link>
+            </div>
+            {data.machine_load.length === 0 ? (
+              <div className="text-[var(--mu)]">No active machines configured.</div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {data.machine_load.map((m) => (
+                  <Link
+                    key={m.machine_id}
+                    to={`/machines/${encodeURIComponent(m.code)}`}
+                    className={`px-2.5 py-1.5 rounded border text-xs flex items-center gap-2 hover:opacity-90 ${loadStripColor(m.load_pct)}`}
+                  >
+                    <span className="font-num font-bold">{m.code}</span>
+                    <span className="tabular-nums font-semibold">{m.load_pct}%</span>
                   </Link>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Main 2-column Widgets */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {/* Late and at-risk orders */}
+            <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+              <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] flex items-center justify-between">
+                <span className="font-semibold">Late &amp; at-risk orders</span>
+                <Link to="/orders/list?health=Late" className="text-[var(--ac)] hover:underline">See all</Link>
+              </div>
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                    <th className="px-2.5 py-1.5">Order</th>
+                    <th className="px-2.5 py-1.5">Customer</th>
+                    <th className="px-2.5 py-1.5">Due</th>
+                    <th className="px-2.5 py-1.5">Predicted finish</th>
+                    <th className="px-2.5 py-1.5">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.late_list.length === 0 ? (
+                    <tr><td colSpan={5} className="p-4 text-center text-[var(--mu)]">No late or at-risk orders.</td></tr>
+                  ) : data.late_list.map((o) => (
+                    <tr key={o.order_no} className="border-b border-[var(--ln)]/60">
+                      <td className="px-2.5 py-1.5 font-num font-semibold">
+                        <Link to={`/orders/${encodeURIComponent(o.order_no)}`} className="text-[var(--ac)] hover:underline">{o.order_no}</Link>
+                      </td>
+                      <td className="px-2.5 py-1.5">{o.customer_name}</td>
+                      <td className="px-2.5 py-1.5 tabular-nums">{o.due_date}</td>
+                      <td className="px-2.5 py-1.5 tabular-nums">{o.predicted_finish || 'Unscheduled'}</td>
+                      <td className={`px-2.5 py-1.5 font-semibold ${o.health === 'Late' ? 'text-[var(--bad)]' : 'text-[var(--warn)]'}`}>
+                        {o.health}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Despatch due this week */}
+            <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+              <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] flex items-center justify-between">
+                <span className="font-semibold">Despatch due this week</span>
+                <Link to="/orders/list?tab=due" className="text-[var(--ac)] hover:underline">Due for despatch</Link>
+              </div>
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                    <th className="px-2.5 py-1.5">Order / Batch</th>
+                    <th className="px-2.5 py-1.5">Item</th>
+                    <th className="px-2.5 py-1.5 text-right">Ready</th>
+                    <th className="px-2.5 py-1.5">Due</th>
+                    <th className="px-2.5 py-1.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.despatch_due.length === 0 ? (
+                    <tr><td colSpan={5} className="p-4 text-center text-[var(--mu)]">No batches due for despatch in the next 7 days.</td></tr>
+                  ) : data.despatch_due.map((b) => (
+                    <tr key={b.batch_id} className="border-b border-[var(--ln)]/60">
+                      <td className="px-2.5 py-1.5 font-num font-semibold">
+                        <Link to={`/orders/${encodeURIComponent(b.order_no)}?tab=despatches`} className="text-[var(--ac)] hover:underline">
+                          {b.order_no} · {b.batch_code}
+                        </Link>
+                      </td>
+                      <td className="px-2.5 py-1.5">{b.item_name}</td>
+                      <td className="px-2.5 py-1.5 text-right tabular-nums">{b.ready_to_despatch} {b.uom}</td>
+                      <td className="px-2.5 py-1.5 tabular-nums">{b.due_date}</td>
+                      <td className="px-2.5 py-1.5 text-right">
+                        {canDespatch && (
+                          <button
+                            type="button"
+                            onClick={() => openDespatchForOrder(b.order_no)}
+                            className="px-2 py-1 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Truck className="w-3 h-3" /> Record despatch
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Material shortages */}
+            <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+              <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] flex items-center justify-between">
+                <span className="font-semibold">Material shortages</span>
+                <Link to="/materials?tab=shortages" className="text-[var(--ac)] hover:underline">See all</Link>
+              </div>
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                    <th className="px-2.5 py-1.5">Order / Step</th>
+                    <th className="px-2.5 py-1.5">Item</th>
+                    <th className="px-2.5 py-1.5 text-right">Short</th>
+                    <th className="px-2.5 py-1.5 text-right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.shortages.length === 0 ? (
+                    <tr><td colSpan={4} className="p-4 text-center text-[var(--mu)]">No active material shortages.</td></tr>
+                  ) : data.shortages.map((s) => (
+                    <tr key={s.requirement_id} className="border-b border-[var(--ln)]/60">
+                      <td className="px-2.5 py-1.5 font-num">{s.order_no} · {s.step_code}</td>
+                      <td className="px-2.5 py-1.5">{s.item_code} — {s.item_name}</td>
+                      <td className="px-2.5 py-1.5 text-right tabular-nums text-[var(--bad)] font-semibold">{s.short_qty} {s.uom}</td>
+                      <td className="px-2.5 py-1.5 text-right">
+                        {canCreatePr && (
+                          <button
+                            type="button"
+                            onClick={() => handleRequestPurchase(s.item_id, s.short_qty, s.needed_by, s.message)}
+                            className="px-2 py-1 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <PackagePlus className="w-3 h-3" /> Request purchase
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Alerts feed + People summary */}
+            <div className="space-y-3">
+              {/* People widget (13.1) */}
+              <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 flex items-center justify-between gap-3">
+                <div>
+                  <div className="font-semibold">People</div>
+                  <div className="text-[var(--mu)] mt-0.5">
+                    On leave today: <strong className="text-[var(--ink)]">{data.people.on_leave_today}</strong> · Operations without operators (next 3d):{' '}
+                    <strong className={data.people.operations_without_operators_3d > 0 ? 'text-[var(--warn)]' : 'text-[var(--ink)]'}>
+                      {data.people.operations_without_operators_3d}
+                    </strong>
+                  </div>
+                </div>
+                {canView('people') && (
+                  <Link to="/people" className="px-2.5 py-1 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] whitespace-nowrap">
+                    Open People
+                  </Link>
+                )}
+              </div>
+
+              {/* Alerts feed (latest 10) */}
+              <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+                <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] flex items-center justify-between">
+                  <span className="font-semibold">Latest alerts ({data.alerts.length})</span>
+                  <Link to="/constraint" className="text-[var(--ac)] hover:underline">Control centre</Link>
+                </div>
+                {data.alerts.length === 0 ? (
+                  <div className="p-4 text-center text-[var(--mu)]">No unresolved alerts.</div>
+                ) : (
+                  <ul className="divide-y divide-[var(--ln)]/60">
+                    {data.alerts.map((al) => (
+                      <li key={al.id} className="px-3 py-2 flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <AlertTriangle className={`w-3.5 h-3.5 shrink-0 ${al.severity === 'Critical' ? 'text-[var(--bad)]' : al.severity === 'Warning' ? 'text-[var(--warn)]' : 'text-[var(--ac)]'}`} />
+                            <Link to={al.link_path} className="font-medium hover:underline truncate">{al.message}</Link>
+                          </div>
+                        </div>
+                        {canAckAlerts && !al.acknowledged_at && (
+                          <button
+                            type="button"
+                            onClick={() => handleAcknowledgeAlert(al.id)}
+                            className="px-2 py-0.5 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3 h-3" /> Ack
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+
+      <DespatchModal
+        open={Boolean(despatchModalTarget)}
+        orderNo={despatchModalTarget?.orderNo || ''}
+        batches={despatchModalTarget?.batches || []}
+        onClose={() => setDespatchModalTarget(null)}
+        onSaved={load}
+      />
     </div>
   );
 }
