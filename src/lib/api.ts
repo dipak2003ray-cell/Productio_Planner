@@ -87,7 +87,13 @@ export async function apiFetch<T = unknown>(
   if (contentType.includes('application/json')) {
     return (await res.json()) as T;
   }
-  return (await res.text()) as T;
+  const rawText = await res.text();
+  if (!rawText) return undefined as T;
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new ApiError(res.status, 'invalid_response', 'Unexpected non-JSON response from server.');
+  }
 }
 
 export async function listSavedViews<T>(kind: 'schedule' | 'planning_filter'): Promise<T[]> {

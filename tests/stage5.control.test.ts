@@ -872,6 +872,17 @@ describe('Stage 5 — Pure R8, R7, Campaigns, Constraint, Buffers & Alerts', () 
       ]);
       assert.equal(refreshed.length, 1);
       assert.equal(refreshed[0].id, 'sv-2');
+
+      // 3) Unexpected HTML/non-JSON 200 response throws structured ApiError rather than returning a raw string
+      globalThis.fetch = (async () =>
+        new Response('<!doctype html><html><body>Login</body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        })) as unknown as typeof fetch;
+      await assert.rejects(
+        () => apiFetch('/api/masters/import/go-live', { method: 'POST' }),
+        (err: unknown) => err instanceof Error && 'code' in err && (err as { code: string }).code === 'invalid_response',
+      );
     } finally {
       globalThis.fetch = origFetch;
     }

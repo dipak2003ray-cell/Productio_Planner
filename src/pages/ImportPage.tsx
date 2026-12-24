@@ -29,8 +29,8 @@ export function ImportPage() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    apiFetch<{ items: TemplateInfo[] }>('/api/masters/import/templates')
-      .then((r) => setTemplates(r.items))
+    apiFetch<{ items?: TemplateInfo[] }>('/api/masters/import/templates')
+      .then((r) => setTemplates(Array.isArray(r?.items) ? r.items : []))
       .catch(() => {});
   }, []);
 
@@ -46,18 +46,32 @@ export function ImportPage() {
       const form = new FormData();
       form.append('file', file);
       form.append('dry_run', String(dryRun));
-      const res = await apiFetch<ImportReport>('/api/masters/import/go-live', {
+      const res = await apiFetch<Partial<ImportReport>>('/api/masters/import/go-live', {
         method: 'POST',
         body: form,
       });
-      setReport(res);
-      if (res.saved) showToast('Import saved successfully.');
+      if (!res || typeof res !== 'object' || (!('ok' in res) && !Array.isArray(res.errors))) {
+        throw new Error('Unexpected response from server while processing import.');
+      }
+      const normalized: ImportReport = {
+        ok: Boolean(res.ok),
+        format: res.format || 'template',
+        dry_run: Boolean(res.dry_run),
+        saved: Boolean(res.saved),
+        errors: Array.isArray(res.errors) ? res.errors : [],
+        reconciliation: Array.isArray(res.reconciliation) ? res.reconciliation : [],
+      };
+      setReport(normalized);
+      if (normalized.saved) showToast('Import saved successfully.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Import failed.');
     } finally {
       setBusy(false);
     }
   };
+
+  const reportErrors = Array.isArray(report?.errors) ? report.errors : [];
+  const reportReconciliation = Array.isArray(report?.reconciliation) ? report.reconciliation : [];
 
   return (
     <div className="max-w-5xl space-y-4">
@@ -113,10 +127,10 @@ export function ImportPage() {
               ? report.saved
                 ? `Import completed (${report.format})`
                 : `Validation passed (${report.format}) — dry run, nothing saved`
-              : `Validation failed — nothing saved (${report.errors.length} error${report.errors.length === 1 ? '' : 's'})`}
+              : `Validation failed — nothing saved (${reportErrors.length} error${reportErrors.length === 1 ? '' : 's'})`}
           </div>
 
-          {report.errors.length > 0 && (
+          {reportErrors.length > 0 && (
             <table className="pp-table">
               <thead>
                 <tr>
@@ -127,7 +141,7 @@ export function ImportPage() {
                 </tr>
               </thead>
               <tbody>
-                {report.errors.map((err, i) => (
+                {reportErrors.map((err, i) => (
                   <tr key={i}>
                     <td className="font-num">{err.sheet}</td>
                     <td className="num">{err.row}</td>
@@ -139,7 +153,7 @@ export function ImportPage() {
             </table>
           )}
 
-          {report.reconciliation.length > 0 && (
+          {reportReconciliation.length > 0 && (
             <table className="pp-table">
               <thead>
                 <tr>
@@ -151,7 +165,7 @@ export function ImportPage() {
                 </tr>
               </thead>
               <tbody>
-                {report.reconciliation.map((rec, i) => (
+                {reportReconciliation.map((rec, i) => (
                   <tr key={i}>
                     <td className="font-num">{rec.sheet}</td>
                     <td className="num">{rec.rows_read}</td>
@@ -185,7 +199,7 @@ export function ImportPage() {
               <tr key={t.id}>
                 <td className="num font-semibold">{t.level}</td>
                 <td className="whitespace-normal">{t.title}</td>
-                <td className="text-[var(--mu)] text-xs">{t.sheets.join(', ')}</td>
+                <td className="text-[var(--mu)] text-xs">{(t.sheets || []).join(', ')}</td>
                 <td className="text-right">
                   <button
                     type="button"
