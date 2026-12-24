@@ -21,6 +21,9 @@ import {
   buildAskSystemInstruction,
   ASK_CAPITAL_REFUSAL_MESSAGE,
   ASK_NOT_FOUND_MESSAGE,
+  ASK_NOT_CONFIGURED_MESSAGE,
+  askAssistant,
+  redactSecrets,
   runAskRetentionJob,
 } from '../src/server/stage7/askService.js';
 import {
@@ -208,6 +211,26 @@ describe('Stage 7 — Ask Panel Security, Scope & Prompt-Injection Defense (Sect
     assert.equal(links.length, 2);
     assert.equal(links[0].href, '/orders/ORD-2026-0001');
     assert.equal(links[1].href, '/machines');
+
+    // Secret redaction & client-side isolation check
+    const prevKey = process.env.GEMINI_API_KEY;
+    try {
+      process.env.GEMINI_API_KEY = 'fake_test_gemini_secret_987654321';
+      assert.equal(
+        redactSecrets('Upstream error for key fake_test_gemini_secret_987654321'),
+        'Upstream error for key [redacted]',
+      );
+      const clientFiles = readAllServerFiles(path.resolve('src/components'))
+        .concat(readAllServerFiles(path.resolve('src/pages')))
+        .concat(readAllServerFiles(path.resolve('src/lib')));
+      for (const { file, content } of clientFiles) {
+        assert.equal(/@google\/genai/.test(content), false, `Client file must not import @google/genai: ${file}`);
+        assert.equal(/process\.env\.GEMINI_API_KEY/.test(content), false, `Client file must not read GEMINI_API_KEY: ${file}`);
+      }
+    } finally {
+      if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevKey;
+    }
   });
 });
 
@@ -314,8 +337,8 @@ if (hasTestDb || requireDb) {
           [`DPT-${tag}`, `Dept ${tag}`],
         )).rows[0].id;
         const calId = (await query<{ id: string }>(
-          `INSERT INTO shift_calendars (name, days_json) VALUES ($1, '{}'::jsonb) RETURNING id`,
-          [`CAL-${tag}`],
+          `INSERT INTO shift_calendars (code, name) VALUES ($1, $2) RETURNING id`,
+          [`CAL-${tag}`, `Calendar ${tag}`],
         )).rows[0].id;
         const mgId = (await query<{ id: string }>(
           `INSERT INTO machine_groups (code, name) VALUES ($1, $2) RETURNING id`,
@@ -327,8 +350,8 @@ if (hasTestDb || requireDb) {
           [`M-${tag}`, `Machine ${tag}`, mgId, deptId, calId],
         )).rows[0].id;
         const custId = (await query<{ id: string }>(
-          `INSERT INTO customers (code, name, priority) VALUES ($1, $2, 'A') RETURNING id`,
-          [`CUST-${tag}`, `Customer ${tag}`],
+          `INSERT INTO customers (code, name, priority_class) VALUES ($1, $2, 'A') RETURNING id`,
+          [`C-${tag}`, `Customer ${tag}`],
         )).rows[0].id;
         const itemId = (await query<{ id: string }>(
           `INSERT INTO items (code, name, item_type, uom, division_id) VALUES ($1, $2, 'FG', 'nos', $3) RETURNING id`,
@@ -348,18 +371,18 @@ if (hasTestDb || requireDb) {
           [`ORD-2026-9901`, custId, divId],
         )).rows[0].id;
         const olId = (await query<{ id: string }>(
-          `INSERT INTO order_lines (order_id, line_no, item_id, qty, due_date)
-           VALUES ($1, 1, $2, 100, CURRENT_DATE + 10) RETURNING id`,
+          `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date)
+           VALUES ($1, 1, $2, 100, 'nos', CURRENT_DATE + 10) RETURNING id`,
           [ordId, itemId],
         )).rows[0].id;
         const jobId = (await query<{ id: string }>(
-          `INSERT INTO jobs (job_no, order_line_id, item_id, qty, due_date, status)
-           VALUES ($1, $2, $3, 100, CURRENT_DATE + 10, 'Completed') RETURNING id`,
-          [`JOB-${tag}`, olId, itemId],
+          `INSERT INTO jobs (job_no, order_line_id, qty, due_date, status)
+           VALUES ($1, $2, 100, CURRENT_DATE + 10, 'Completed') RETURNING id`,
+          [`JOB-${tag}`, olId],
         )).rows[0].id;
         const batchId = (await query<{ id: string }>(
-          `INSERT INTO batches (job_id, batch_no, batch_code, qty, status)
-           VALUES ($1, 1, $2, 100, 'Completed') RETURNING id`,
+          `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status)
+           VALUES ($1, 1, $2, 100, CURRENT_DATE + 10, 'Completed') RETURNING id`,
           [jobId, `B-${tag}`],
         )).rows[0].id;
 
@@ -431,6 +454,81 @@ if (hasTestDb || requireDb) {
         );
         const ret = await runAskRetentionJob(now);
         assert.equal(ret.messages_deleted, 1);
+
+        // Ask without GEMINI_API_KEY returns 503 with clear message and no key leak
+        const prevGeminiKey = process.env.GEMINI_API_KEY;
+        const origConsoleError = console.error;
+        const loggedErrors: string[] = [];
+        console.error = (...args: unknown[]) => {
+          loggedErrors.push(args.map((a) => String(a)).join(' '));
+        };
+        try {
+          delete process.env.GEMINI_API_KEY;
+          await assert.rejects(
+            () => askAssistant(
+              { id: userId, name: 'Planner S7', role: 'Planner', employee_id: null, division_scope: [divId] },
+              'Which orders are open?',
+            ),
+            (err: unknown) => {
+              const e = err as { status?: number; message?: string };
+              return e.status === 503 && e.message === ASK_NOT_CONFIGURED_MESSAGE;
+            },
+          );
+
+          // Insert a real open purchase request to verify Ask queries purchase_requests.need_by cleanly
+          await query(
+            `INSERT INTO purchase_requests (request_no, item_id, qty, need_by, status)
+             VALUES ($1, $2, 25, CURRENT_DATE + 5, 'Open')`,
+            [`PR-${tag}`, itemId],
+          );
+
+          // Ask with GEMINI_API_KEY set succeeds, persists conversation + audit log, and never leaks the key
+          const fakeSecret = 'TEST_SECRET_GEMINI_KEY_NEVER_LEAK_123456';
+          process.env.GEMINI_API_KEY = fakeSecret;
+          const askRes = await askAssistant(
+            { id: userId, name: 'Planner S7', role: 'Planner', employee_id: null, division_scope: [divId] },
+            'Which orders are open?',
+            {
+              callModel: async (params) => {
+                assert.match(params.input, /ORD-2026-9901/);
+                assert.match(params.input, new RegExp(`PR-${tag}`));
+                return `Order ORD-2026-9901 is open. (echo check: ${fakeSecret})`;
+              },
+            },
+          );
+          assert.equal(askRes.assistant_message.content.includes(fakeSecret), false);
+          assert.equal(askRes.assistant_message.content.includes('[redacted]'), true);
+          assert.ok(askRes.assistant_message.links.some((l) => l.label === 'Order ORD-2026-9901'));
+
+          // Confirm error path also redacts secret from logs
+          await assert.rejects(
+            () => askAssistant(
+              { id: userId, name: 'Planner S7', role: 'Planner', employee_id: null, division_scope: [divId] },
+              'Trigger error test',
+              {
+                callModel: async () => {
+                  throw new Error(`Model failed with key ${fakeSecret}`);
+                },
+              },
+            ),
+            (err: unknown) => {
+              const e = err as { status?: number; message?: string };
+              return e.status === 502 && !String(e.message || '').includes(fakeSecret);
+            },
+          );
+
+          assert.equal(loggedErrors.some((l) => l.includes(fakeSecret)), false, 'Secret leaked into error log!');
+
+          const msgRows = await query<{ content: string }>(`SELECT content FROM ask_messages`);
+          assert.equal(msgRows.rows.some((r) => r.content.includes(fakeSecret)), false, 'Secret leaked into ask_messages!');
+
+          const auditRows = await query<{ after_json: unknown }>(`SELECT after_json FROM audit_logs WHERE entity = 'ask_assistant'`);
+          assert.equal(auditRows.rows.some((r) => JSON.stringify(r.after_json).includes(fakeSecret)), false, 'Secret leaked into audit_logs!');
+        } finally {
+          console.error = origConsoleError;
+          if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+          else process.env.GEMINI_API_KEY = prevGeminiKey;
+        }
       }, { cleanBefore: true });
     });
 
@@ -463,23 +561,20 @@ if (hasTestDb || requireDb) {
     it('benchmarks D11 scale (60 users, 40 machines, 300 employees, 5,000 items, 500 jobs, 5,000 operations)', async () => {
       await withTestDatabase(async () => {
         const workDay = toIstDateOnly(new Date());
-        const calDays = {
-          mon: [{ code: 'A', name: 'General', start: '08:00', end: '16:00', breaks: [] }],
-          tue: [{ code: 'A', name: 'General', start: '08:00', end: '16:00', breaks: [] }],
-          wed: [{ code: 'A', name: 'General', start: '08:00', end: '16:00', breaks: [] }],
-          thu: [{ code: 'A', name: 'General', start: '08:00', end: '16:00', breaks: [] }],
-          fri: [{ code: 'A', name: 'General', start: '08:00', end: '16:00', breaks: [] }],
-          sat: [{ code: 'A', name: 'General', start: '08:00', end: '16:00', breaks: [] }],
-          sun: [],
-        };
 
         const divId = (await query<{ id: string }>(`INSERT INTO divisions (code, name) VALUES ('D11-DIV', 'Main') RETURNING id`)).rows[0].id;
         const deptId = (await query<{ id: string }>(`INSERT INTO departments (code, name) VALUES ('D11-DPT', 'Prod') RETURNING id`)).rows[0].id;
         const calId = (await query<{ id: string }>(
-          `INSERT INTO shift_calendars (name, days_json) VALUES ('D11-CAL', $1::jsonb) RETURNING id`,
-          [JSON.stringify(calDays)],
+          `INSERT INTO shift_calendars (code, name) VALUES ('D11-CAL', 'D11 Shift Calendar') RETURNING id`,
         )).rows[0].id;
-        const custId = (await query<{ id: string }>(`INSERT INTO customers (code, name, priority) VALUES ('D11-C1', 'Cust 1', 'A') RETURNING id`)).rows[0].id;
+        // Real shift rows Mon-Sat (weekdays 1..6) 08:00-16:00 per 001_initial_schema.sql
+        await query(
+          `INSERT INTO shifts (calendar_id, shift_code, weekday, start_time, end_time)
+           SELECT $1, 'A', w, '08:00'::time, '16:00'::time
+             FROM generate_series(1, 6) AS w`,
+          [calId],
+        );
+        const custId = (await query<{ id: string }>(`INSERT INTO customers (code, name, priority_class) VALUES ('D11-C1', 'Cust 1', 'A') RETURNING id`)).rows[0].id;
         const scenId = (await query<{ id: string }>(`SELECT id FROM scenarios WHERE is_live = true AND is_active = true LIMIT 1`)).rows[0].id;
 
         // 4 machine groups, 40 machines
@@ -500,10 +595,10 @@ if (hasTestDb || requireDb) {
 
         // 300 employees, 60 users
         await query(
-          `INSERT INTO employees (code, name, department_id)
-           SELECT 'D11-E' || LPAD(g::text, 3, '0'), 'Emp ' || g, $1
+          `INSERT INTO employees (code, name, department_id, calendar_id)
+           SELECT 'D11-E' || LPAD(g::text, 3, '0'), 'Emp ' || g, $1, $2
              FROM generate_series(1, 300) AS g`,
-          [deptId],
+          [deptId, calId],
         );
         await query(
           `INSERT INTO users (email, name, role, password_hash)
@@ -533,8 +628,8 @@ if (hasTestDb || requireDb) {
         const ordIds = ordRes.rows.map((r) => r.id);
 
         const olRes = await query<{ id: string }>(
-          `INSERT INTO order_lines (order_id, line_no, item_id, qty, due_date)
-           SELECT ($1::uuid[])[((g - 1) / 5) + 1], ((g - 1) % 5) + 1, ($2::uuid[])[g], 100, CURRENT_DATE + 20
+          `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date)
+           SELECT ($1::uuid[])[((g - 1) / 5) + 1], ((g - 1) % 5) + 1, ($2::uuid[])[g], 100, 'nos', CURRENT_DATE + 20
              FROM generate_series(1, 500) AS g
            RETURNING id`,
           [ordIds, fgItemIds],
@@ -542,17 +637,17 @@ if (hasTestDb || requireDb) {
         const olIds = olRes.rows.map((r) => r.id);
 
         const jobRes = await query<{ id: string }>(
-          `INSERT INTO jobs (job_no, order_line_id, item_id, qty, due_date, status)
-           SELECT 'D11-JOB-' || LPAD(g::text, 4, '0'), ($1::uuid[])[g], ($2::uuid[])[g], 100, CURRENT_DATE + 20, 'Released'
+          `INSERT INTO jobs (job_no, order_line_id, qty, due_date, status)
+           SELECT 'D11-JOB-' || LPAD(g::text, 4, '0'), ($1::uuid[])[g], 100, CURRENT_DATE + 20, 'Released'
              FROM generate_series(1, 500) AS g
            RETURNING id`,
-          [olIds, fgItemIds],
+          [olIds],
         );
         const jobIds = jobRes.rows.map((r) => r.id);
 
         const batchRes = await query<{ id: string }>(
-          `INSERT INTO batches (job_id, batch_no, batch_code, qty, status)
-           SELECT ($1::uuid[])[g], 1, 'D11-B-' || LPAD(g::text, 4, '0'), 100, 'Released'
+          `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status)
+           SELECT ($1::uuid[])[g], 1, 'D11-B-' || LPAD(g::text, 4, '0'), 100, CURRENT_DATE + 20, 'Released'
              FROM generate_series(1, 500) AS g
            RETURNING id`,
           [jobIds],
@@ -598,8 +693,8 @@ if (hasTestDb || requireDb) {
         const rawTok = crypto.randomBytes(24).toString('hex');
         const tokHash = crypto.createHash('sha256').update(rawTok).digest('hex');
         await query(
-          `INSERT INTO sessions (user_id, token_hash, csrf_token, expires_at, last_seen_at)
-           VALUES ($1, $2, 'csrf_d11', now() + interval '2 hours', now())`,
+          `INSERT INTO sessions (user_id, token_hash, expires_at, last_activity_at)
+           VALUES ($1, $2, now() + interval '2 hours', now())`,
           [adminId, tokHash],
         );
 
@@ -621,9 +716,22 @@ if (hasTestDb || requireDb) {
           const oViewMs = await timeFetch(`/api/orders/${ordRes.rows[0].order_no}/view`);
           const boardMs = await timeFetch(`/api/schedule?from=${workDay}&days=28`);
 
-          const lastOpId = opIds[opIds.length - 1];
-          const lastOpRow = (await query<{ updated_at: Date; machine_id: string }>(`SELECT updated_at, (SELECT machine_id FROM operation_schedules WHERE operation_id = $1 AND is_active = true LIMIT 1) AS machine_id FROM operations WHERE id = $1`, [lastOpId])).rows[0];
-          const moveStart = new Date(baseStartMs + 200 * 3600_000).toISOString();
+          const lastOpRow = (await query<{ id: string; updated_at: Date; machine_id: string }>(
+            `SELECT op.id, op.updated_at, os.machine_id
+               FROM operation_schedules os
+               JOIN operations op ON op.id = os.operation_id
+              WHERE os.scenario_id = $1 AND os.is_active = true AND op.is_active = true
+              ORDER BY os.planned_start DESC
+              LIMIT 1`,
+            [scenId],
+          )).rows[0];
+          const lastOpId = lastOpRow.id;
+          // Pick a guaranteed Mon-Sat 09:00 IST working slot strictly after all 125 hourly slots (~5.2 days)
+          const moveDate = new Date(baseStartMs + 10 * 24 * 3600_000 + 3600_000);
+          if (new Date(moveDate.getTime() + 330 * 60_000).getUTCDay() === 0) {
+            moveDate.setTime(moveDate.getTime() + 24 * 3600_000);
+          }
+          const moveStart = moveDate.toISOString();
           const tMove0 = performance.now();
           await withTransaction((client) =>
             validateAndMoveOperationTx(client, {

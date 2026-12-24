@@ -207,7 +207,7 @@ export async function buildScopedReadOnlyContext(user: AskUserContext): Promise<
       active_ops: string;
     }>(
       `SELECT m.code, m.name, m.status, m.speed_factor::text,
-              COUNT(DISTINCT os.operation_id)::text AS active_ops
+              COUNT(DISTINCT CASE WHEN s.id IS NOT NULL AND op.id IS NOT NULL THEN os.operation_id END)::text AS active_ops
          FROM machines m
          LEFT JOIN operation_schedules os ON os.machine_id = m.id AND os.is_active = true
          LEFT JOIN scenarios s ON s.id = os.scenario_id AND s.is_live = true AND s.is_active = true
@@ -264,12 +264,12 @@ export async function buildScopedReadOnlyContext(user: AskUserContext): Promise<
       item_code: string;
       item_name: string;
     }>(
-      `SELECT pr.request_no, pr.status, pr.qty::text, pr.needed_by::text,
+      `SELECT pr.request_no, pr.status, pr.qty::text, pr.need_by::text AS needed_by,
               i.code AS item_code, i.name AS item_name
          FROM purchase_requests pr
          JOIN items i ON i.id = pr.item_id
         WHERE pr.is_active = true AND pr.status IN ('Open', 'Ordered')
-        ORDER BY pr.needed_by ASC
+        ORDER BY pr.need_by ASC
         LIMIT 25`,
     );
     parts.push(wrapUntrustedData('open_purchase_requests', prRes.rows));
@@ -425,9 +425,27 @@ export async function clearUserAskConversation(userId: string): Promise<void> {
   });
 }
 
+export function redactSecrets(input: string): string {
+  let out = String(input || '');
+  for (const keyName of ['GEMINI_API_KEY', 'SCHEDULER_SECRET', 'DATABASE_URL', 'ADMIN_PASSWORD']) {
+    const val = (process.env[keyName] || '').trim();
+    if (val && val.length >= 6) {
+      out = out.split(val).join('[redacted]');
+    }
+  }
+  return out;
+}
+
+export interface AskModelCallParams {
+  model: string;
+  input: string;
+  system_instruction: string;
+}
+
 export async function askAssistant(
   user: AskUserContext,
   question: string,
+  options?: { callModel?: (params: AskModelCallParams) => Promise<string> },
 ): Promise<{
   conversation_id: string;
   user_message: AskMessageRecord;
@@ -471,11 +489,6 @@ export async function askAssistant(
   } else {
     const scoped = await buildScopedReadOnlyContext(user);
     const systemInstruction = buildAskSystemInstruction(user);
-    const ai = new GoogleGenAI({
-      apiKey: (process.env.GEMINI_API_KEY || '').trim(),
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
-
     const inputPrompt = [
       'PLAN DATA (READ-ONLY):',
       scoped.contextText || wrapUntrustedData('empty', []),
@@ -484,16 +497,34 @@ export async function askAssistant(
       trimmed,
     ].join('\n');
 
-    const interaction = await ai.interactions.create({
-      model: ASK_MODEL,
-      input: inputPrompt,
-      system_instruction: systemInstruction,
-      store: false,
-    });
+    let extracted = '';
+    try {
+      if (options?.callModel) {
+        extracted = (await options.callModel({
+          model: ASK_MODEL,
+          input: inputPrompt,
+          system_instruction: systemInstruction,
+        }) || '').trim();
+      } else {
+        const ai = new GoogleGenAI({
+          apiKey: (process.env.GEMINI_API_KEY || '').trim(),
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const interaction = await ai.interactions.create({
+          model: ASK_MODEL,
+          input: inputPrompt,
+          system_instruction: systemInstruction,
+          store: false,
+        });
+        extracted = (interaction.output_text || '').trim();
+      }
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      console.error(JSON.stringify({ level: 'error', msg: 'Ask model request failed', detail: safeMsg }));
+      throw new HttpError(502, 'ask_failed', 'Unable to get an answer right now. Please try again.');
+    }
 
-    const extracted = (interaction.output_text || '').trim();
-
-    answerText = extracted || ASK_NOT_FOUND_MESSAGE;
+    answerText = redactSecrets(extracted) || ASK_NOT_FOUND_MESSAGE;
     links = extractEntityLinks(answerText, scoped.knownOrders, scoped.knownMachines);
   }
 

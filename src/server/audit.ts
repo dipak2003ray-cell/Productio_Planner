@@ -18,6 +18,12 @@ const REDACT_KEYS = new Set([
   'invite_token_hash',
   'reset_token_hash',
   'token_hash',
+  'gemini_api_key',
+  'api_key',
+  'apikey',
+  'scheduler_secret',
+  'authorization',
+  'x-scheduler-secret',
 ]);
 
 function redact(value: unknown): unknown {

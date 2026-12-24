@@ -136,7 +136,14 @@ export function createApiApp(): express.Express {
       });
       return;
     }
-    console.error(JSON.stringify({ level: 'error', msg: pgErr?.message || 'Unexpected error', at: new Date().toISOString() }));
+    let safeErrMsg = String(pgErr?.message || 'Unexpected error');
+    for (const secretKey of ['GEMINI_API_KEY', 'SCHEDULER_SECRET', 'DATABASE_URL', 'ADMIN_PASSWORD']) {
+      const secretVal = (process.env[secretKey] || '').trim();
+      if (secretVal && secretVal.length >= 6) {
+        safeErrMsg = safeErrMsg.split(secretVal).join('[redacted]');
+      }
+    }
+    console.error(JSON.stringify({ level: 'error', msg: safeErrMsg, at: new Date().toISOString() }));
     res.status(pgErr?.status || 500).json({
       error: { code: 'server_error', message: 'An unexpected server error occurred.' },
     });
