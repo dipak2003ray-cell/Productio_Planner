@@ -108,8 +108,23 @@ export function DespatchModal({ open, orderNo, batches: initialBatches, onClose,
       title={`Record despatch · ${orderNo}`}
       widthClass="max-w-2xl"
       onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="px-3 py-1.5 border border-[var(--ln)] rounded text-xs cursor-pointer">
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form="despatch-form"
+            disabled={saving || loading}
+            className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] text-xs font-semibold cursor-pointer disabled:opacity-50"
+          >
+            {saving ? 'Saving...' : 'Save despatch'}
+          </button>
+        </>
+      }
     >
-      <form onSubmit={handleSubmit} className="flex flex-col gap-3 text-xs">
+      <form id="despatch-form" onSubmit={handleSubmit} className="flex flex-col gap-3 text-xs">
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <label className="flex flex-col gap-1">
             <span>Despatch date</span>
@@ -191,19 +206,6 @@ export function DespatchModal({ open, orderNo, batches: initialBatches, onClose,
         </div>
 
         {error && <div className="p-2 rounded bg-[var(--bad-bg)] text-[var(--bad)] font-medium">{error}</div>}
-
-        <div className="flex justify-end gap-2 pt-2">
-          <button type="button" onClick={onClose} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
-            Cancel
-          </button>
-          <button
-            type="submit"
-            disabled={saving || loading}
-            className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer disabled:opacity-50"
-          >
-            {saving ? 'Saving...' : 'Save despatch'}
-          </button>
-        </div>
       </form>
     </Drawer>
   );

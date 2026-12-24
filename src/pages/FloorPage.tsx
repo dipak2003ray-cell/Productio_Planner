@@ -274,7 +274,7 @@ export function FloorPage() {
     : 0;
 
   return (
-    <div className="font-floor max-w-2xl w-full mx-auto flex flex-col gap-3 pb-10 overflow-x-hidden">
+    <div className="font-floor max-w-2xl w-full mx-auto flex flex-col gap-3 pb-[72px] overflow-x-hidden">
       {/* Header bar optimised for 360px phones */}
       <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 flex flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -609,9 +609,26 @@ export function FloorPage() {
       )}
 
       {/* Pause dialog */}
-      <Drawer open={Boolean(pauseCard)} title={t.pauseTitle} widthClass="max-w-sm" onClose={() => setPauseCard(null)}>
+      <Drawer
+        open={Boolean(pauseCard)}
+        title={t.pauseTitle}
+        widthClass="max-w-sm"
+        onClose={() => setPauseCard(null)}
+        footer={
+          pauseCard ? (
+            <div className="w-full grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setPauseCard(null)} className="min-h-[48px] border border-[var(--ln)] rounded font-semibold cursor-pointer">
+                {t.cancel}
+              </button>
+              <button type="submit" form="floor-pause-form" className="min-h-[48px] rounded bg-[var(--warn)] text-white font-bold cursor-pointer">
+                {t.pause}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
         {pauseCard && (
-          <form onSubmit={submitPause} className="font-floor flex flex-col gap-3 text-sm">
+          <form id="floor-pause-form" onSubmit={submitPause} className="font-floor flex flex-col gap-3 text-sm">
             <div className="text-xs text-[var(--mu)]">{pauseCard.order_no} · {pauseCard.operation_name}</div>
             <label className="flex flex-col gap-1">
               <span className="font-semibold text-xs">{t.pauseReasonLabel}</span>
@@ -636,22 +653,31 @@ export function FloorPage() {
                 className="min-h-[48px] px-3 border border-[var(--ln)] rounded bg-[var(--sf)] text-sm"
               />
             </label>
-            <div className="grid grid-cols-2 gap-2 pt-2">
-              <button type="button" onClick={() => setPauseCard(null)} className="min-h-[48px] border border-[var(--ln)] rounded font-semibold cursor-pointer">
-                {t.cancel}
-              </button>
-              <button type="submit" className="min-h-[48px] rounded bg-[var(--warn)] text-white font-bold cursor-pointer">
-                {t.pause}
-              </button>
-            </div>
           </form>
         )}
       </Drawer>
 
       {/* Update Quantity dialog */}
-      <Drawer open={Boolean(qtyCard)} title={t.updateQtyTitle} widthClass="max-w-sm" onClose={() => setQtyCard(null)}>
+      <Drawer
+        open={Boolean(qtyCard)}
+        title={t.updateQtyTitle}
+        widthClass="max-w-sm"
+        onClose={() => setQtyCard(null)}
+        footer={
+          qtyCard ? (
+            <div className="w-full grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setQtyCard(null)} className="min-h-[48px] border border-[var(--ln)] rounded font-semibold cursor-pointer">
+                {t.cancel}
+              </button>
+              <button type="submit" form="floor-qty-form" className="min-h-[48px] rounded bg-[var(--ac)] text-[var(--ac-ink)] font-bold cursor-pointer">
+                {t.save}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
         {qtyCard && (
-          <form onSubmit={submitUpdateQty} className="font-floor flex flex-col gap-3 text-sm">
+          <form id="floor-qty-form" onSubmit={submitUpdateQty} className="font-floor flex flex-col gap-3 text-sm">
             <div className="text-xs text-[var(--mu)]">{qtyCard.order_no} · {qtyCard.operation_name}</div>
             <label className="flex flex-col gap-1">
               <span className="font-semibold text-xs">{t.qtyDoneSoFar} ({qtyCard.uom})</span>
@@ -686,20 +712,67 @@ export function FloorPage() {
                 className="min-h-[48px] px-3 border border-[var(--ln)] rounded bg-[var(--sf)] text-sm"
               />
             </label>
-            <div className="grid grid-cols-2 gap-2 pt-2">
-              <button type="button" onClick={() => setQtyCard(null)} className="min-h-[48px] border border-[var(--ln)] rounded font-semibold cursor-pointer">
-                {t.cancel}
-              </button>
-              <button type="submit" className="min-h-[48px] rounded bg-[var(--ac)] text-[var(--ac-ink)] font-bold cursor-pointer">
-                {t.save}
-              </button>
-            </div>
           </form>
         )}
       </Drawer>
 
       {/* Complete dialog (Section 16.2 + T14) */}
-      <Drawer open={Boolean(completeCard)} title={t.completeTitle} widthClass="max-w-sm" onClose={() => { setCompleteCard(null); setConfirmShortOpen(false); }}>
+      <Drawer
+        open={Boolean(completeCard)}
+        title={t.completeTitle}
+        widthClass="max-w-sm"
+        onClose={() => { setCompleteCard(null); setConfirmShortOpen(false); }}
+        footer={
+          completeCard ? (
+            confirmShortOpen ? (
+              <div className="w-full grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmShortOpen(false)}
+                  className="min-h-[48px] border border-[var(--ln)] bg-[var(--sf)] rounded font-semibold cursor-pointer"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => submitComplete(true)}
+                  className="min-h-[48px] rounded bg-[var(--bad)] text-white font-bold cursor-pointer"
+                >
+                  {t.complete}
+                </button>
+              </div>
+            ) : (
+              <div className="w-full flex flex-col gap-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCompleteCard(null)}
+                    className="min-h-[48px] border border-[var(--ln)] rounded font-semibold cursor-pointer"
+                  >
+                    {t.cancel}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => submitComplete(false)}
+                    className="min-h-[48px] rounded bg-[var(--ok)] text-white font-bold cursor-pointer"
+                  >
+                    {t.complete}
+                  </button>
+                </div>
+                {completeShortDiff > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmShortOpen(true)}
+                    className="min-h-[48px] px-3 rounded border border-[var(--bad)] text-[var(--bad)] font-semibold cursor-pointer"
+                  >
+                    {t.completeShortBtn}
+                  </button>
+                )}
+              </div>
+            )
+          ) : undefined
+        }
+      >
         {completeCard && (
           <div className="font-floor flex flex-col gap-3 text-sm">
             <div className="text-xs text-[var(--mu)]">
@@ -748,55 +821,11 @@ export function FloorPage() {
               </div>
             )}
 
-            {confirmShortOpen ? (
-              <div className="p-3 rounded border border-[var(--bad)] bg-[var(--bad-bg)] flex flex-col gap-2">
+            {confirmShortOpen && (
+              <div className="p-3 rounded border border-[var(--bad)] bg-[var(--bad-bg)]">
                 <div className="text-xs font-bold text-[var(--bad)]">
                   {formatFloorTemplate(t.confirmShortPrompt, { short: completeShortDiff })}
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setConfirmShortOpen(false)}
-                    className="min-h-[48px] border border-[var(--ln)] bg-[var(--sf)] rounded font-semibold cursor-pointer"
-                  >
-                    {t.cancel}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => submitComplete(true)}
-                    className="min-h-[48px] rounded bg-[var(--bad)] text-white font-bold cursor-pointer"
-                  >
-                    {t.complete}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2 pt-2">
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setCompleteCard(null)}
-                    className="min-h-[48px] border border-[var(--ln)] rounded font-semibold cursor-pointer"
-                  >
-                    {t.cancel}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => submitComplete(false)}
-                    className="min-h-[48px] rounded bg-[var(--ok)] text-white font-bold cursor-pointer"
-                  >
-                    {t.complete}
-                  </button>
-                </div>
-                {completeShortDiff > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmShortOpen(true)}
-                    className="min-h-[48px] px-3 rounded border border-[var(--bad)] text-[var(--bad)] font-semibold cursor-pointer"
-                  >
-                    {t.completeShortBtn}
-                  </button>
-                )}
               </div>
             )}
           </div>
@@ -804,9 +833,26 @@ export function FloorPage() {
       </Drawer>
 
       {/* Report problem dialog */}
-      <Drawer open={Boolean(problemCard)} title={t.problemTitle} widthClass="max-w-sm" onClose={() => setProblemCard(null)}>
+      <Drawer
+        open={Boolean(problemCard)}
+        title={t.problemTitle}
+        widthClass="max-w-sm"
+        onClose={() => setProblemCard(null)}
+        footer={
+          problemCard ? (
+            <div className="w-full grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setProblemCard(null)} className="min-h-[48px] border border-[var(--ln)] rounded font-semibold cursor-pointer">
+                {t.cancel}
+              </button>
+              <button type="submit" form="floor-problem-form" className="min-h-[48px] rounded bg-[var(--bad)] text-white font-bold cursor-pointer">
+                {t.send}
+              </button>
+            </div>
+          ) : undefined
+        }
+      >
         {problemCard && (
-          <form onSubmit={submitProblem} className="font-floor flex flex-col gap-3 text-sm">
+          <form id="floor-problem-form" onSubmit={submitProblem} className="font-floor flex flex-col gap-3 text-sm">
             <div className="text-xs text-[var(--mu)]">{problemCard.order_no} · {problemCard.operation_name}</div>
             <label className="flex flex-col gap-1">
               <span className="font-semibold text-xs">{t.problemTypeLabel}</span>
@@ -845,14 +891,6 @@ export function FloorPage() {
                 className="min-h-[48px] px-3 border border-[var(--ln)] rounded bg-[var(--sf)] text-sm"
               />
             </label>
-            <div className="grid grid-cols-2 gap-2 pt-2">
-              <button type="button" onClick={() => setProblemCard(null)} className="min-h-[48px] border border-[var(--ln)] rounded font-semibold cursor-pointer">
-                {t.cancel}
-              </button>
-              <button type="submit" className="min-h-[48px] rounded bg-[var(--bad)] text-white font-bold cursor-pointer">
-                {t.send}
-              </button>
-            </div>
           </form>
         )}
       </Drawer>

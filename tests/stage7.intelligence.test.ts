@@ -241,6 +241,50 @@ describe('Stage 7 — Ask Panel Security, Scope & Prompt-Injection Defense (Sect
       else process.env.GEMINI_API_KEY = prevKey;
     }
   });
+
+  it('places Ask trigger in top bar and keeps drawer footers pinned with 72px bottom clearance and higher z-index', () => {
+    const read = (rel: string) => fs.readFileSync(path.resolve(rel), 'utf8');
+    const askSrc = read('src/components/AskPanel.tsx');
+    const shellSrc = read('src/components/AppShell.tsx');
+    const drawerSrc = read('src/components/Drawer.tsx');
+    const calSrc = read('src/pages/CalendarsPage.tsx');
+    const routingSrc = read('src/pages/MastersPages.tsx');
+    const despatchSrc = read('src/components/DespatchModal.tsx');
+    const orderFormSrc = read('src/pages/OrderFormPage.tsx');
+    const orderViewSrc = read('src/pages/OrderViewPage.tsx');
+    const floorSrc = read('src/pages/FloorPage.tsx');
+
+    // Floating bottom-right Ask trigger must not exist; Ask panel itself stays 400px, high z-index, and 72px padded footer
+    assert.equal(/fixed bottom-4 right-4/.test(askSrc), false, 'Floating bottom-right Ask button must be removed');
+    assert.match(askSrc, /w-\[400px\]/);
+    assert.match(askSrc, /z-\[60\]/);
+    assert.match(askSrc, /<form[^>]*sticky bottom-0 z-10[^>]*pb-\[72px\]/);
+
+    // Top bar Ask button gated by permitted role, next to HelpCircle, plus 72px clearance on <main>
+    assert.match(shellSrc, /<header[\s\S]*canUseAsk[\s\S]*<span>Ask<\/span>[\s\S]*HelpCircle/);
+    assert.match(shellSrc, /<main className="flex-1 overflow-y-auto p-4 pb-\[72px\]">/);
+    assert.match(shellSrc, /\{canUseAsk && <AskPanel open=\{showAsk\} onClose=\{\(\) => setShowAsk\(false\)\} \/>\}/);
+
+    // Drawer primitive: higher stacking than floating elements, >= 72px body bottom pad, sticky >= 72px padded footer
+    assert.match(drawerSrc, /fixed inset-0 z-\[60\]/);
+    assert.match(drawerSrc, /flex-1 overflow-y-auto p-4 pb-\[72px\]/);
+    assert.match(drawerSrc, /sticky bottom-0 z-10[\s\S]*pb-\[72px\]/);
+
+    // Key drawers pin their Cancel/Save action bars into Drawer footer= and pages keep >= 72px bottom padding
+    assert.match(calSrc, /<Drawer[\s\S]*footer=/);
+    assert.match(routingSrc, /function RoutingEditorDrawer[\s\S]*<Drawer[\s\S]*footer=/);
+    assert.match(despatchSrc, /<Drawer[\s\S]*footer=/);
+    assert.match(orderFormSrc, /pb-\[72px\]/);
+    assert.match(orderFormSrc, /title="Check earliest date"[\s\S]*?footer=/);
+    assert.match(orderFormSrc, /title="Discard changes"[\s\S]*?footer=/);
+    assert.match(orderViewSrc, /title=\{editDespatch \? `Edit \$\{editDespatch\.despatch_no\}` : 'Edit despatch'\}[\s\S]*?footer=/);
+    assert.match(orderViewSrc, /title=\{deleteDespatchTarget \? `Delete \$\{deleteDespatchTarget\.despatch_no\}` : 'Delete despatch'\}[\s\S]*?footer=/);
+    assert.match(floorSrc, /pb-\[72px\] overflow-x-hidden/);
+    assert.match(floorSrc, /title=\{t\.pauseTitle\}[\s\S]*?footer=/);
+    assert.match(floorSrc, /title=\{t\.updateQtyTitle\}[\s\S]*?footer=/);
+    assert.match(floorSrc, /title=\{t\.completeTitle\}[\s\S]*?footer=/);
+    assert.match(floorSrc, /title=\{t\.problemTitle\}[\s\S]*?footer=/);
+  });
 });
 
 describe('Stage 7 — ERP Adapter Stub (Section 17.6)', () => {

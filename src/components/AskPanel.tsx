@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { MessageSquare, Send, Trash2, X } from 'lucide-react';
+import { Send, Trash2, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 
@@ -24,9 +24,8 @@ interface AskConversationResponse {
   messages: AskMessage[];
 }
 
-export function AskPanel() {
+export function AskPanel({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { showToast } = useAuth();
-  const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [sending, setSending] = useState(false);
   const [configured, setConfigured] = useState(true);
@@ -64,11 +63,11 @@ export function AskPanel() {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open]);
+  }, [open, onClose]);
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -107,30 +106,18 @@ export function AskPanel() {
     }
   };
 
-  return (
-    <>
-      {!open && (
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          aria-label="Ask"
-          className="fixed bottom-4 right-4 z-40 h-10 px-3.5 rounded-md bg-[var(--ink)] text-[var(--sf)] border border-[var(--ink)] shadow-sm inline-flex items-center gap-2 text-xs font-semibold hover:opacity-90 cursor-pointer print:hidden"
-        >
-          <MessageSquare className="w-4 h-4 shrink-0" />
-          <span>Ask</span>
-        </button>
-      )}
+  if (!open) return null;
 
-      {open && (
-        <aside
-          aria-label="Ask assistant"
-          className="fixed top-0 right-0 bottom-0 z-50 w-[400px] max-w-full bg-[var(--sf)] border-l border-[var(--ln)] shadow-lg flex flex-col print:hidden"
-        >
-          <div className="h-14 px-4 border-b border-[var(--ln)] flex items-center justify-between gap-2 shrink-0">
-            <div>
-              <div className="text-sm font-bold text-[var(--ink)]">Ask</div>
-              <div className="text-[11px] text-[var(--mu)]">Read-only plan data assistant</div>
-            </div>
+  return (
+    <aside
+      aria-label="Ask assistant"
+      className="fixed top-0 right-0 bottom-0 z-[60] w-[400px] max-w-full bg-[var(--sf)] border-l border-[var(--ln)] shadow-lg flex flex-col print:hidden"
+    >
+      <div className="h-14 px-4 border-b border-[var(--ln)] flex items-center justify-between gap-2 shrink-0">
+        <div>
+          <div className="text-sm font-bold text-[var(--ink)]">Ask</div>
+          <div className="text-[11px] text-[var(--mu)]">Read-only plan data assistant</div>
+        </div>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
@@ -143,7 +130,7 @@ export function AskPanel() {
               </button>
               <button
                 type="button"
-                onClick={() => setOpen(false)}
+                onClick={onClose}
                 aria-label="Close Ask panel"
                 className="w-8 h-8 inline-flex items-center justify-center rounded hover:bg-[var(--muted-bg)] cursor-pointer"
               >
@@ -186,7 +173,7 @@ export function AskPanel() {
                         <Link
                           key={`${m.id}-${lnk.label}`}
                           to={lnk.href}
-                          onClick={() => setOpen(false)}
+                          onClick={onClose}
                           className="px-2 py-0.5 rounded border border-[var(--ln)] bg-[var(--sf)] text-[var(--ink)] hover:bg-[var(--muted-bg)] text-[11px] font-medium"
                         >
                           {lnk.label}
@@ -206,7 +193,7 @@ export function AskPanel() {
             </div>
           )}
 
-          <form onSubmit={handleSend} className="p-3 border-t border-[var(--ln)] flex items-end gap-2 shrink-0">
+          <form onSubmit={handleSend} className="sticky bottom-0 z-10 bg-[var(--sf)] px-3 pt-3 pb-[72px] border-t border-[var(--ln)] flex items-end gap-2 shrink-0">
             <textarea
               rows={2}
               value={question}
@@ -230,8 +217,6 @@ export function AskPanel() {
               <span>{sending ? 'Sending...' : 'Send'}</span>
             </button>
           </form>
-        </aside>
-      )}
-    </>
+    </aside>
   );
 }

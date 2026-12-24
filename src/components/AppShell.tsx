@@ -5,10 +5,11 @@ import {
   CalendarDays, Sliders, FileText, Boxes, Users, ClipboardList,
   Settings, ShieldCheck, Upload, Database, GitBranch, Layers,
   Factory, Clock, Building2, UserCheck, Package, AlertTriangle, Kanban, Gauge, Repeat,
-  BarChart3, Smartphone,
+  BarChart3, Smartphone, MessageSquare,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
+import { ROLES } from '../shared/constants';
 import { Drawer } from './Drawer';
 import { AlertsDrawer } from './AlertsDrawer';
 import { AskPanel } from './AskPanel';
@@ -31,6 +32,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [showHelp, setShowHelp] = useState(false);
   const [showAlerts, setShowAlerts] = useState(false);
+  const [showAsk, setShowAsk] = useState(false);
   const [showPwModal, setShowPwModal] = useState(false);
   const [alertCounts, setAlertCounts] = useState({ critical: 0, warning: 0 });
   const [scenarioName, setScenarioName] = useState('Live');
@@ -40,6 +42,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const isFloorRoute = location.pathname.startsWith('/floor');
   const collapsed = Boolean(user?.menu_collapsed);
+  const canUseAsk = Boolean(user?.role && (ROLES as readonly string[]).includes(user.role));
 
   useEffect(() => {
     apiFetch<{ critical: number; warning: number }>('/api/alerts/summary')
@@ -137,7 +140,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="h-screen flex flex-col bg-[var(--bg)] text-[var(--ink)] overflow-hidden">
       {/* Top bar (56px, Section 6.1) */}
-      <header className="h-14 bg-[var(--sf)] border-b border-[var(--ln)] px-3 flex items-center gap-3 shrink-0 z-30">
+      <header className="h-14 bg-[var(--sf)] border-b border-[var(--ln)] px-2 sm:px-3 flex items-center gap-2 sm:gap-3 shrink-0 z-30">
         <button
           type="button"
           onClick={() => setMenuCollapsed(!collapsed)}
@@ -150,13 +153,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
         <Link
           to="/"
-          className="text-[15px] font-bold tracking-tight text-[var(--ink)] whitespace-nowrap shrink-0 mr-2"
+          className="text-[14px] sm:text-[15px] font-bold tracking-tight text-[var(--ink)] whitespace-nowrap shrink-0 sm:mr-2 truncate"
         >
           Production Planner
         </Link>
 
         {/* Global search */}
-        <div className="relative flex-1 max-w-md">
+        <div className="hidden sm:block relative flex-1 max-w-md min-w-0">
           <Search className="w-3.5 h-3.5 text-[var(--mu)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             ref={searchRef}
@@ -202,8 +205,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           )}
         </div>
 
-        <div className="ml-auto flex items-center gap-2 shrink-0">
-          <div className="px-2.5 h-8 inline-flex items-center gap-1.5 border border-[var(--ln)] rounded bg-[var(--sf-2)] text-xs whitespace-nowrap shrink-0">
+        <div className="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <div className="hidden sm:inline-flex px-2.5 h-8 items-center gap-1.5 border border-[var(--ln)] rounded bg-[var(--sf-2)] text-xs whitespace-nowrap shrink-0">
             <span className="font-semibold text-[var(--ok)]">Live</span>
             <span className="text-[var(--mu)]">{scenarioName}</span>
           </div>
@@ -219,6 +222,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Bell className="w-3.5 h-3.5" />
               <span className="tabular-nums text-[var(--bad)] font-semibold">{alertCounts.critical}</span>
               <span className="tabular-nums text-[var(--mu)]">{alertCounts.warning}</span>
+            </button>
+          )}
+
+          {canUseAsk && (
+            <button
+              type="button"
+              onClick={() => setShowAsk(true)}
+              aria-label="Ask"
+              title="Ask"
+              className="h-8 px-2.5 inline-flex items-center gap-1.5 border border-[var(--ln)] rounded bg-[var(--sf)] hover:bg-[var(--muted-bg)] text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+              <span>Ask</span>
             </button>
           )}
 
@@ -476,7 +492,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </aside>
 
         {/* Main content area */}
-        <main className="flex-1 overflow-y-auto p-4">{children}</main>
+        <main className="flex-1 overflow-y-auto p-4 pb-[72px]">{children}</main>
       </div>
 
       {/* Toast */}
@@ -517,7 +533,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       />
 
       {/* Ask Assistant side panel (Section 15.5) */}
-      <AskPanel />
+      {canUseAsk && <AskPanel open={showAsk} onClose={() => setShowAsk(false)} />}
 
       {/* Change password drawer */}
       <Drawer
@@ -525,8 +541,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         title="Change password"
         widthClass="max-w-sm"
         onClose={() => setShowPwModal(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setShowPwModal(false)} className="px-3 py-1.5 border border-[var(--ln)] rounded text-xs cursor-pointer">
+              Cancel
+            </button>
+            <button type="submit" form="change-pw-form" className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] text-xs font-semibold cursor-pointer">
+              Update password
+            </button>
+          </>
+        }
       >
-        <form onSubmit={handlePasswordChange} className="flex flex-col gap-3 text-xs">
+        <form id="change-pw-form" onSubmit={handlePasswordChange} className="flex flex-col gap-3 text-xs">
           <label className="flex flex-col gap-1">
             <span>Current password</span>
             <input
@@ -549,14 +575,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             />
           </label>
           {pwError && <p className="text-[var(--bad)] m-0">{pwError}</p>}
-          <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={() => setShowPwModal(false)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
-              Cancel
-            </button>
-            <button type="submit" className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">
-              Update password
-            </button>
-          </div>
         </form>
       </Drawer>
     </div>

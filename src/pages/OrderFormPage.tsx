@@ -464,7 +464,7 @@ export function OrderFormPage() {
   }
 
   return (
-    <div className="flex flex-col gap-3 max-w-6xl">
+    <div className="flex flex-col gap-3 max-w-6xl pb-[72px]">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-3">
@@ -865,14 +865,8 @@ export function OrderFormPage() {
         title="Check earliest date"
         widthClass="max-w-md"
         onClose={() => setEarliestDialog(null)}
-      >
-        <div className="flex flex-col gap-3 text-xs">
-          <p className="m-0">
-            Earliest finish: <strong className="tabular-nums">{earliestDialog?.finish ? formatIstShortDate(earliestDialog.finish) : '—'}</strong>.{' '}
-            Earliest despatch: <strong className="tabular-nums">{earliestDialog?.despatch ? formatIstShortDate(earliestDialog.despatch) : '—'}</strong>.{' '}
-            Limiting factor: <strong>{earliestDialog?.limiting || '—'}</strong>.
-          </p>
-          <div className="flex justify-end gap-2 pt-2">
+        footer={
+          <>
             <button type="button" onClick={() => setEarliestDialog(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
               Close
             </button>
@@ -881,7 +875,15 @@ export function OrderFormPage() {
                 Use this date
               </button>
             )}
-          </div>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0">
+            Earliest finish: <strong className="tabular-nums">{earliestDialog?.finish ? formatIstShortDate(earliestDialog.finish) : '—'}</strong>.{' '}
+            Earliest despatch: <strong className="tabular-nums">{earliestDialog?.despatch ? formatIstShortDate(earliestDialog.despatch) : '—'}</strong>.{' '}
+            Limiting factor: <strong>{earliestDialog?.limiting || '—'}</strong>.
+          </p>
         </div>
       </Drawer>
 
@@ -891,10 +893,8 @@ export function OrderFormPage() {
         title="Change order type"
         widthClass="max-w-sm"
         onClose={() => setPendingTypeChange(null)}
-      >
-        <div className="flex flex-col gap-3 text-xs">
-          <p className="m-0">Changing the order type removes the custom routing and BOM of every line.</p>
-          <div className="flex justify-end gap-2 pt-2">
+        footer={
+          <>
             <button type="button" onClick={() => setPendingTypeChange(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
               Cancel
             </button>
@@ -911,7 +911,11 @@ export function OrderFormPage() {
             >
               Change
             </button>
-          </div>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0">Changing the order type removes the custom routing and BOM of every line.</p>
         </div>
       </Drawer>
 
@@ -921,10 +925,8 @@ export function OrderFormPage() {
         title="Replace unstarted operations"
         widthClass="max-w-sm"
         onClose={() => setReplaceOpsConfirm(null)}
-      >
-        <div className="flex flex-col gap-3 text-xs">
-          <p className="m-0">{replaceOpsConfirm?.count} unstarted operations will be replaced. Started operations stay.</p>
-          <div className="flex justify-end gap-2 pt-2">
+        footer={
+          <>
             <button type="button" onClick={() => setReplaceOpsConfirm(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
               Cancel
             </button>
@@ -945,7 +947,11 @@ export function OrderFormPage() {
             >
               Continue
             </button>
-          </div>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0">{replaceOpsConfirm?.count} unstarted operations will be replaced. Started operations stay.</p>
         </div>
       </Drawer>
 
@@ -955,17 +961,19 @@ export function OrderFormPage() {
         title="Missing routing or BOM"
         widthClass="max-w-md"
         onClose={() => setConfirmMissingModal(null)}
-      >
-        <div className="flex flex-col gap-3 text-xs">
-          <p className="m-0">{confirmMissingModal?.message}</p>
-          <div className="flex justify-end gap-2 pt-2">
+        footer={
+          <>
             <button type="button" onClick={() => setConfirmMissingModal(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
               Cancel
             </button>
             <button type="button" onClick={handleConfirmPending} className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">
               Confirm and mark pending
             </button>
-          </div>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0">{confirmMissingModal?.message}</p>
         </div>
       </Drawer>
 
@@ -975,17 +983,8 @@ export function OrderFormPage() {
         title="Release order check"
         widthClass="max-w-md"
         onClose={() => setReleaseModal(null)}
-      >
-        <div className="flex flex-col gap-3 text-xs">
-          <p className="m-0 font-medium">{releaseModal?.message}</p>
-          {releaseModal && releaseModal.blocked.length > 0 && (
-            <ul className="m-0 pl-4 text-[var(--bad)] flex flex-col gap-1">
-              {releaseModal.blocked.map((b) => (
-                <li key={b.line_no}>{b.reason}</li>
-              ))}
-            </ul>
-          )}
-          <div className="flex flex-wrap justify-end gap-2 pt-2">
+        footer={
+          <>
             <button type="button" onClick={() => setReleaseModal(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
               Close
             </button>
@@ -998,7 +997,18 @@ export function OrderFormPage() {
                 {releaseModal.blocked.length > 0 ? 'Release ready lines only' : 'Confirm release'}
               </button>
             )}
-          </div>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0 font-medium">{releaseModal?.message}</p>
+          {releaseModal && releaseModal.blocked.length > 0 && (
+            <ul className="m-0 pl-4 text-[var(--bad)] flex flex-col gap-1">
+              {releaseModal.blocked.map((b) => (
+                <li key={b.line_no}>{b.reason}</li>
+              ))}
+            </ul>
+          )}
         </div>
       </Drawer>
 
@@ -1008,6 +1018,21 @@ export function OrderFormPage() {
         title={`Start custom routing — ${startFromLine?.label || ''}`}
         widthClass="max-w-md"
         onClose={() => setStartFromLine(null)}
+        footer={
+          <>
+            <button type="button" onClick={() => setStartFromLine(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={startFromChoice === 'template' && !startFromTemplateId}
+              onClick={handleCopyRouting}
+              className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer disabled:opacity-50"
+            >
+              Start
+            </button>
+          </>
+        }
       >
         <div className="flex flex-col gap-3 text-xs">
           <label className={`p-3 border border-[var(--ln)] rounded flex items-start gap-2 ${!startFromLine?.hasStdRouting ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-[var(--sf-2)]'}`}>
@@ -1065,20 +1090,6 @@ export function OrderFormPage() {
               <div className="text-[var(--mu)]">Add routing steps manually.</div>
             </div>
           </label>
-
-          <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={() => setStartFromLine(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={startFromChoice === 'template' && !startFromTemplateId}
-              onClick={handleCopyRouting}
-              className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer disabled:opacity-50"
-            >
-              Start
-            </button>
-          </div>
         </div>
       </Drawer>
 
@@ -1088,17 +1099,19 @@ export function OrderFormPage() {
         title="Resume order"
         widthClass="max-w-sm"
         onClose={() => setResumeConfirmOpen(false)}
-      >
-        <div className="flex flex-col gap-3 text-xs">
-          <p className="m-0">Resume order <strong className="font-num">{orderNo}</strong>?</p>
-          <div className="flex justify-end gap-2 pt-2">
+        footer={
+          <>
             <button type="button" onClick={() => setResumeConfirmOpen(false)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
               Cancel
             </button>
             <button type="button" onClick={handleConfirmResume} className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">
               Resume
             </button>
-          </div>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0">Resume order <strong className="font-num">{orderNo}</strong>?</p>
         </div>
       </Drawer>
 
@@ -1108,17 +1121,19 @@ export function OrderFormPage() {
         title="Discard changes"
         widthClass="max-w-sm"
         onClose={() => setCancelDiscardOpen(false)}
-      >
-        <div className="flex flex-col gap-3 text-xs">
-          <p className="m-0">You have unsaved changes. Leave without saving?</p>
-          <div className="flex justify-end gap-2 pt-2">
+        footer={
+          <>
             <button type="button" onClick={() => setCancelDiscardOpen(false)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">
               Stay
             </button>
             <button type="button" onClick={() => navigate('/orders/list')} className="px-3 py-1.5 rounded bg-[var(--bad)] text-white font-semibold cursor-pointer">
               Discard
             </button>
-          </div>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3 text-xs">
+          <p className="m-0">You have unsaved changes. Leave without saving?</p>
         </div>
       </Drawer>
 

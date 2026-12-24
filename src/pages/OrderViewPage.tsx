@@ -1184,7 +1184,25 @@ export function OrderViewPage() {
 
       <OperationDrawer operationId={drawerOpId} onClose={() => setDrawerOpId(null)} onChanged={load} />
 
-      <Drawer open={showExpedite} title="Expedite order" widthClass="max-w-sm" onClose={() => setShowExpedite(false)}>
+      <Drawer
+        open={showExpedite}
+        title="Expedite order"
+        widthClass="max-w-sm"
+        onClose={() => setShowExpedite(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setShowExpedite(false)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+            <button
+              type="button"
+              disabled={!expediteReason.trim()}
+              onClick={handleExpedite}
+              className="px-3 py-1.5 rounded bg-[var(--bad)] text-white font-semibold cursor-pointer disabled:opacity-50"
+            >
+              Expedite
+            </button>
+          </>
+        }
+      >
         <div className="flex flex-col gap-3 text-xs">
           <p className="m-0 text-[var(--mu)]">Sets priority to Urgent and queues an auto-plan run.</p>
           <label className="flex flex-col gap-1">
@@ -1196,21 +1214,23 @@ export function OrderViewPage() {
               className="p-2 border border-[var(--ln)] rounded bg-[var(--sf)]"
             />
           </label>
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setShowExpedite(false)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
-            <button
-              type="button"
-              disabled={!expediteReason.trim()}
-              onClick={handleExpedite}
-              className="px-3 py-1.5 rounded bg-[var(--bad)] text-white font-semibold cursor-pointer disabled:opacity-50"
-            >
-              Expedite
-            </button>
-          </div>
         </div>
       </Drawer>
 
-      <Drawer open={Boolean(splitTarget)} title="Split batch" widthClass="max-w-sm" onClose={() => setSplitTarget(null)}>
+      <Drawer
+        open={Boolean(splitTarget)}
+        title="Split batch"
+        widthClass="max-w-sm"
+        onClose={() => setSplitTarget(null)}
+        footer={
+          splitTarget ? (
+            <>
+              <button type="button" onClick={() => setSplitTarget(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+              <button type="button" onClick={handleSplitBatch} className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Split</button>
+            </>
+          ) : undefined
+        }
+      >
         {splitTarget && (
           <div className="flex flex-col gap-3 text-xs">
             <label className="flex flex-col gap-1">
@@ -1238,15 +1258,22 @@ export function OrderViewPage() {
               />
             </label>
             <p className="m-0 text-[var(--mu)]">Both parts must meet minimum batch and split lot rules.</p>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setSplitTarget(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
-              <button type="button" onClick={handleSplitBatch} className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Split</button>
-            </div>
           </div>
         )}
       </Drawer>
 
-      <Drawer open={mergeForm.open} title="Merge batches" widthClass="max-w-sm" onClose={() => setMergeForm((p) => ({ ...p, open: false }))}>
+      <Drawer
+        open={mergeForm.open}
+        title="Merge batches"
+        widthClass="max-w-sm"
+        onClose={() => setMergeForm((p) => ({ ...p, open: false }))}
+        footer={
+          <>
+            <button type="button" onClick={() => setMergeForm((p) => ({ ...p, open: false }))} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+            <button type="button" onClick={handleMergeBatches} className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Merge</button>
+          </>
+        }
+      >
         <div className="flex flex-col gap-3 text-xs">
           <label className="flex flex-col gap-1">
             <span>Target batch (keep)</span>
@@ -1268,10 +1295,6 @@ export function OrderViewPage() {
               {distinctBatches.map((b) => <option key={b.batch_id} value={b.batch_id}>{b.batch_code}</option>)}
             </select>
           </label>
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setMergeForm((p) => ({ ...p, open: false }))} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
-            <button type="button" onClick={handleMergeBatches} className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Merge</button>
-          </div>
         </div>
       </Drawer>
       <DespatchModal
@@ -1286,9 +1309,22 @@ export function OrderViewPage() {
       />
 
       {/* Admin Edit Despatch Drawer */}
-      <Drawer open={Boolean(editDespatch && editDespForm)} title={editDespatch ? `Edit ${editDespatch.despatch_no}` : 'Edit despatch'} widthClass="max-w-md" onClose={() => { setEditDespatch(null); setEditDespForm(null); }}>
+      <Drawer
+        open={Boolean(editDespatch && editDespForm)}
+        title={editDespatch ? `Edit ${editDespatch.despatch_no}` : 'Edit despatch'}
+        widthClass="max-w-md"
+        onClose={() => { setEditDespatch(null); setEditDespForm(null); }}
+        footer={
+          editDespatch && editDespForm ? (
+            <>
+              <button type="button" onClick={() => { setEditDespatch(null); setEditDespForm(null); }} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+              <button type="submit" form="edit-despatch-form" className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Save</button>
+            </>
+          ) : undefined
+        }
+      >
         {editDespatch && editDespForm && (
-          <form onSubmit={handleSaveEditDespatch} className="flex flex-col gap-3 text-xs">
+          <form id="edit-despatch-form" onSubmit={handleSaveEditDespatch} className="flex flex-col gap-3 text-xs">
             <label className="flex flex-col gap-1">
               <span>Despatch date</span>
               <input type="date" required value={editDespForm.despatch_date} onChange={(e) => setEditDespForm((f) => f ? { ...f, despatch_date: e.target.value } : f)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
@@ -1327,27 +1363,32 @@ export function OrderViewPage() {
               <span>Reason for edit (required, min 3 chars)</span>
               <input type="text" required minLength={3} maxLength={200} value={editDespForm.reason} onChange={(e) => setEditDespForm((f) => f ? { ...f, reason: e.target.value } : f)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
             </label>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => { setEditDespatch(null); setEditDespForm(null); }} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
-              <button type="submit" className="px-3 py-1.5 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold cursor-pointer">Save</button>
-            </div>
           </form>
         )}
       </Drawer>
 
       {/* Admin Delete Despatch Drawer */}
-      <Drawer open={Boolean(deleteDespatchTarget)} title={deleteDespatchTarget ? `Delete ${deleteDespatchTarget.despatch_no}` : 'Delete despatch'} widthClass="max-w-sm" onClose={() => setDeleteDespatchTarget(null)}>
+      <Drawer
+        open={Boolean(deleteDespatchTarget)}
+        title={deleteDespatchTarget ? `Delete ${deleteDespatchTarget.despatch_no}` : 'Delete despatch'}
+        widthClass="max-w-sm"
+        onClose={() => setDeleteDespatchTarget(null)}
+        footer={
+          deleteDespatchTarget ? (
+            <>
+              <button type="button" onClick={() => setDeleteDespatchTarget(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
+              <button type="submit" form="delete-despatch-form" className="px-3 py-1.5 rounded bg-[var(--bad)] text-white font-semibold cursor-pointer">Delete despatch</button>
+            </>
+          ) : undefined
+        }
+      >
         {deleteDespatchTarget && (
-          <form onSubmit={handleConfirmDeleteDespatch} className="flex flex-col gap-3 text-xs">
+          <form id="delete-despatch-form" onSubmit={handleConfirmDeleteDespatch} className="flex flex-col gap-3 text-xs">
             <p className="m-0 text-[var(--mu)]">Deleting this despatch reverses its quantities on the order batches. Enter a mandatory reason.</p>
             <label className="flex flex-col gap-1">
               <span>Reason (required, min 3 chars)</span>
               <input type="text" required minLength={3} maxLength={200} value={deleteDespReason} onChange={(e) => setDeleteDespReason(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
             </label>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setDeleteDespatchTarget(null)} className="px-3 py-1.5 border border-[var(--ln)] rounded cursor-pointer">Cancel</button>
-              <button type="submit" className="px-3 py-1.5 rounded bg-[var(--bad)] text-white font-semibold cursor-pointer">Delete despatch</button>
-            </div>
           </form>
         )}
       </Drawer>
