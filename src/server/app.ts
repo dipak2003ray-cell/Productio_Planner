@@ -13,6 +13,7 @@ import { constraintRouter } from './routes/constraint.js';
 import { floorRouter } from './routes/floor.js';
 import { despatchesRouter } from './routes/despatches.js';
 import { metricsRouter } from './routes/metrics.js';
+import { stage7Router, internalJobsRouter } from './routes/stage7.js';
 
 export function isBlockedDocsPath(rawUrl: string): boolean {
   const withoutQuery = rawUrl.split('?')[0]?.split('#')[0] || '';
@@ -63,13 +64,17 @@ export function createApiApp(): express.Express {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'same-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
   app.use(express.json({ limit: '2mb' }));
 
-  // Health endpoint (Section 19)
-  app.get('/api/health', async (_req, res) => {
+  // Health endpoints (Section 19)
+  const healthHandler = async (_req: Request, res: Response) => {
     const db = await checkDatabaseHealth();
     res.status(db.connected || !db.configured ? 200 : 503).json({
       ok: db.connected,
@@ -77,7 +82,9 @@ export function createApiApp(): express.Express {
       queue: db.connected ? 'database_ready' : 'unavailable',
       message: db.error || null,
     });
-  });
+  };
+  app.get('/health', healthHandler);
+  app.get('/api/health', healthHandler);
 
   // Rate limit API calls (120 req/min per session/user or IP, Section 19)
   app.use('/api', rateLimitMiddleware);
@@ -94,6 +101,8 @@ export function createApiApp(): express.Express {
   app.use('/api', floorRouter);
   app.use('/api', despatchesRouter);
   app.use('/api', metricsRouter);
+  app.use('/api', stage7Router);
+  app.use('/api/internal', internalJobsRouter);
 
   // API 404
   app.use('/api', (_req, res) => {

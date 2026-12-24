@@ -989,7 +989,39 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const recompDone = await waitForJobDone(adminC, recompId, 60_000);
     assert.equal(recompDone.json.status, 'succeeded', `Recompute job failed: ${recompDone.text}`);
 
-    assert.ok(calls >= 85, `Expected >= 85 API calls, ran ${calls}`);
+    // Stage 7 routes: duration suggestions, Ask panel, ERP status, protected internal scheduler jobs
+    const durSug = await checkRoute(plannerUser, 'GET', `/api/machines/${mA1Id}/duration-suggestions`);
+    assert.equal(durSug.status, 200, `duration-suggestions failed: ${durSug.text}`);
+
+    const askStatus = await checkRoute(plannerUser, 'GET', '/api/ask/status');
+    assert.equal(askStatus.status, 200, `ask/status failed: ${askStatus.text}`);
+
+    const askConv = await checkRoute(plannerUser, 'GET', '/api/ask/conversation');
+    assert.equal(askConv.status, 200, `ask/conversation failed: ${askConv.text}`);
+
+    // Unauthorized role asking about capital is refused before Gemini call with 201 + refusal message
+    const askCapRefuse = await checkRoute(plannerUser, 'POST', '/api/ask/message', {
+      question: 'What is our capital blocked in rupees?',
+    });
+    assert.equal(askCapRefuse.status, 201, `ask/message capital refusal failed: ${askCapRefuse.text}`);
+    assert.match(String((askCapRefuse.json as { assistant_message?: { content?: string } }).assistant_message?.content || ''), /do not have access to capital/i);
+
+    const askClear = await req('DELETE', '/api/ask/conversation', plannerUser);
+    assert.equal(askClear.status, 204, `ask/conversation DELETE expected 204, got ${askClear.status}`);
+
+    const erpStatus = await checkRoute(adminC, 'GET', '/api/erp/status');
+    assert.equal(erpStatus.status, 200, `erp/status failed: ${erpStatus.text}`);
+    assert.equal((await req('GET', '/api/erp/status', plannerUser)).status, 403);
+
+    // Health endpoint check
+    const healthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(healthRes.status, 200);
+
+    // Internal scheduler endpoint refuses missing secret (401/503)
+    const unauthSched = await fetch(`${baseUrl}/api/internal/jobs/alert-digest`, { method: 'POST' });
+    assert.ok([401, 503].includes(unauthSched.status), `Expected 401/503 without scheduler secret, got ${unauthSched.status}`);
+
+    assert.ok(calls >= 90, `Expected >= 90 API calls, ran ${calls}`);
     assert.equal(errors.length, 0, `API smoke test found errors:\n${errors.join('\n')}`);
   });
 });

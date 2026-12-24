@@ -1468,7 +1468,7 @@ export async function runHoldAutoExpiryJob(
       await c.query(
         `INSERT INTO alerts (alert_type, severity, order_id, message, raised_at)
          VALUES ('A21', 'Info', $1, $2, $3)`,
-        [o.id, `Hold on order ${o.order_no} ended automatically; status restored to ${res.status}.`, now],
+        [o.id, `Hold on order ${o.order_no} ended. Status is back to ${res.status}.`, now],
       );
       resumedOrders.push(o.order_no);
     }
@@ -1503,7 +1503,7 @@ export async function runHoldEndingSoonAlertJob(
       if (existing.rows.length > 0) continue;
       await c.query(
         `INSERT INTO alerts (alert_type, severity, order_id, message, raised_at)
-         VALUES ('A22', 'Warning', $1, $2, $3)`,
+         VALUES ('A22', 'Info', $1, $2, $3)`,
         [o.id, msg, now],
       );
       raisedOrders.push(o.order_no);

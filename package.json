@@ -15,9 +15,11 @@
     "test:stage4": "tsx --test tests/stage4.planning.test.ts",
     "test:stage5": "tsx --test tests/stage5.control.test.ts",
     "test:stage6": "tsx --test tests/stage6.floor_money.test.ts",
+    "test:stage7": "tsx --test tests/stage7.intelligence.test.ts",
     "test:api-smoke": "tsx --test tests/api.smoke.db.test.ts"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "@noble/hashes": "^2.5.1",
     "@tailwindcss/vite": "^4.3.5",
     "@types/express": "^5.0.6",

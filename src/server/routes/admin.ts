@@ -39,6 +39,8 @@ adminRouter.get('/search', ...guard, async (req, res, next) => {
       return;
     }
     const like = `%${q}%`;
+    const scope = Array.isArray(req.user?.division_scope) ? req.user!.division_scope.filter(Boolean) : [];
+    const hasScope = scope.length > 0 && req.user?.role !== 'Admin';
     const [machines, items, orders, jobs] = await Promise.all([
       query(
         `SELECT id, code, name FROM machines WHERE is_active = true AND (code ILIKE $1 OR name ILIKE $1) ORDER BY code LIMIT 10`,
@@ -48,14 +50,38 @@ adminRouter.get('/search', ...guard, async (req, res, next) => {
         `SELECT id, code, name, item_type FROM items WHERE is_active = true AND (code ILIKE $1 OR name ILIKE $1) ORDER BY code LIMIT 10`,
         [like],
       ),
-      query(
-        `SELECT id, order_no AS code, COALESCE(customer_po_no, status) AS name FROM orders WHERE is_active = true AND order_no ILIKE $1 ORDER BY order_no LIMIT 10`,
-        [like],
-      ),
-      query(
-        `SELECT id, job_no AS code, status AS name FROM jobs WHERE is_active = true AND job_no ILIKE $1 ORDER BY job_no LIMIT 10`,
-        [like],
-      ),
+      hasScope
+        ? query(
+            `SELECT id, order_no AS code, COALESCE(customer_po_no, status) AS name
+               FROM orders
+              WHERE is_active = true AND order_no ILIKE $1 AND division_id = ANY($2::uuid[])
+              ORDER BY order_no LIMIT 10`,
+            [like, scope],
+          )
+        : query(
+            `SELECT id, order_no AS code, COALESCE(customer_po_no, status) AS name
+               FROM orders
+              WHERE is_active = true AND order_no ILIKE $1
+              ORDER BY order_no LIMIT 10`,
+            [like],
+          ),
+      hasScope
+        ? query(
+            `SELECT j.id, j.job_no AS code, j.status AS name
+               FROM jobs j
+               JOIN order_lines ol ON ol.id = j.order_line_id
+               JOIN orders o ON o.id = ol.order_id
+              WHERE j.is_active = true AND j.job_no ILIKE $1 AND o.division_id = ANY($2::uuid[])
+              ORDER BY j.job_no LIMIT 10`,
+            [like, scope],
+          )
+        : query(
+            `SELECT id, job_no AS code, status AS name
+               FROM jobs
+              WHERE is_active = true AND job_no ILIKE $1
+              ORDER BY job_no LIMIT 10`,
+            [like],
+          ),
     ]);
     res.json({
       orders: orders.rows,

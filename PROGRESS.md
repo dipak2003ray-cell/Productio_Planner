@@ -1,6 +1,6 @@
 # Production Planner — Implementation Progress
 
-**Current Stage:** Stage 6 — Shop Floor & Money (Complete; Stages 1–5 accepted/complete; Stage 7 NOT started)
+**Current Stage:** Stage 7 — Intelligence, Hardening & Go-live (Complete; Stages 1–6 accepted; pending GitHub Actions DB/perf run)
 
 ---
 
@@ -13,8 +13,8 @@
 | 3. Orders and planning documents | Sales orders (Regular & Custom), order numbering, order import, routing editor & stage-wise BOM, Plan batches (`R15`), Confirm/Release/Hold/Resume/Cancel, pending flags, A21/A22 hold jobs | **Accepted** |
 | 4. Planning screens | Machine View, Order View, Schedule Board, Planning Workspace, What-If Scenarios, Saved Views | **Accepted (CI green)** |
 | 5. Materials, people and constraint control | Material Check (`R8`), Store Issue Queue, Purchase Follow-up, People (skills, pools, shifts, leave, Named mode `R7`, waiting share `T70`), Constraint & Buffer dashboard (`26`), Campaigns (`25.4`), Alerts (`18`) | **Accepted (CI green)** |
-| 6. Shop floor and money | Operator My Tasks (EN/HI/BN at 360px), Issue queue & PR receipts edit, Despatch & Close order, Order Cost & Capital (`T16`), Dashboard & Metrics (`13`, `T21–T26`), Shift/Day plan CSV/PDF exports | **Complete (128 pure/contract tests pass; DB suites run in GitHub Actions; Stage 7 not started)** |
-| 7. Intelligence, hardening and go-live | Ask panel, Security & Performance hardening, Cut-over go-live | Not started |
+| 6. Shop floor and money | Operator My Tasks (EN/HI/BN at 360px), Issue queue & PR receipts edit, Despatch & Close order, Order Cost & Capital (`T16`), Dashboard & Metrics (`13`, `T21–T26`), Shift/Day plan CSV/PDF exports | **Accepted (CI green; reconciled with Section 18.1)** |
+| 7. Intelligence, hardening and go-live | Duration learning (`15.3`), Ask panel (`15.5`), ERP adapter stub (`17.6`), D11 perf indexes & benchmark (`17.4`), Security review (`19`), Dockerfile & `DEPLOYMENT.md`, protected scheduled jobs | **Complete (DB/D11 benchmark runs in GitHub Actions)** |
 
 ---
 
@@ -323,4 +323,61 @@ In `/docs/01_Specification_v1_3_text.md`, Section 4.13 lists duplicate rows wher
 ### Exact Verification Results (Local)
 - **Full test command (`npx tsx --test --test-concurrency=1` across all 8 test files):** **128 passed, 0 failed, 0 individual tests skipped** across 33 suites (DB suites in `stage1.db`, `stage3.orders`, `stage4.planning`, `stage5.control`, `stage6.floor_money`, and `api.smoke.db` skip locally when `TEST_DATABASE_URL` is unset and are mandatory in GitHub Actions via `REQUIRE_DB_TESTS: "1"`).
 - **`npm run lint` (`tsc --noEmit`) & `npm run build` (`vite build`):** Both succeeded with 0 errors.
-- **Stage 7:** NOT started.
+- **Stage 6 Reconciliation:** Completed below before starting Stage 7.
+
+---
+
+## Stage 6 Reconciliation (vs Sections 10.5, 10.6, 16.2, 18.1, 23.5)
+
+### Alert IDs (Section 18.1)
+- Verified code already emits `A09` (frozen-window override), `A10` (order line waiting for despatch), `A11` (idle issued material), `A12` (low cover), and `A15` (floor problem reported). The earlier Stage 6 chat summary had mislabelled `A9`–`A12`; no code used `A09`–`A12` for other meanings.
+- Stage 6 alerts mentioned in the request that are **not** in Section 18.1 (`batch ready for despatch`, `order despatched`, `purchase request raised`) do **not** exist in the database insert code and were **not** added under `A09`–`A12`.
+- Real Alert mismatches fixed in this turn:
+  - `src/server/orders/service.ts`: `A21` message updated to exact Section 18.1 wording (`Hold on order <no> ended. Status is back to <status>.`).
+  - `src/server/orders/service.ts`: `A22` severity updated from `'Warning'` to `'Info'` per Section 18.1.
+  - `src/server/stage5/service.ts`: `A07` overrun threshold updated from `> 100%` to `> 130%` of `planned_minutes` per Section 18.1.
+  - `src/server/stage5/service.ts`: `A10` waiting-for-despatch threshold fixed to `> 2` days per Section 18.1.
+- Added automated guard test in `tests/stage7.intelligence.test.ts` verifying every Alert ID (`A01`–`A23`) matches Section 18.1 role routing and message templates.
+- Full as-built screen text inventory written to `/docs/SCREEN_TEXT_REFERENCE.md`.
+
+### Deviations awaiting owner approval
+
+None of the items below have been removed yet; listed for owner sign-off:
+
+| Screen / Component | Item | Current App Behaviour | Specification Reference |
+| --- | --- | --- | --- |
+| Operator screen (`FloorPage.tsx`, `floorI18n.ts`) | Header controls | Language selector (`EN` / `हिन्दी` / `বাংলা`) in header and `batch_code` shown on task card; `Loading...` placeholder; `qty_done / batch_qty uom` display | Sections 16.2 / 23.5 |
+| Operator screen (`FloorPage.tsx`) | Update quantity dialog | Adds `Scrap quantity` and `Note (optional)` fields alongside `Quantity done so far`, `Cancel`, `Save` | Section 23.5 specifies only `Quantity done so far`, `Cancel`, `Save` |
+| Operator screen (`FloorPage.tsx`) | Pause dialog | Adds `Note (optional)` field alongside mandatory `Reason` dropdown and `Pause` button | Section 16.2 specifies `Reason` dropdown + `Pause` |
+| Floor problem API (`src/server/routes/floor.ts`) | Problem type aliases | Server enum accepts legacy aliases (`Material problem`, `Tool problem`, `Quality problem`, `Other`) mapped to canonical 16.2 values (`Machine breakdown`, `Material missing`, `Quality issue`, `Need help`); UI list already matches 16.2 exactly | Section 16.2 |
+| Operator screen (`floorI18n.ts`) | Toast wording | `Problem reported to Supervisor and Planner.`, `Step completed. Final step ready for despatch.`, `Operation paused.`, `Operation started.`, `Operation resumed.`, `Quantity updated.` | Sections 16.2 / 23.5 |
+| Despatch dialog (`DespatchModal.tsx`) | Column labels | Uses `Due`, `Batch qty`, `Already desp.`, `Ready` (abbreviated headers) alongside `Item`, `Batch`, `This despatch`, `Despatch date`, `Vehicle number`, `Note`, `Cancel`, `Save despatch` | Section 10.6 (`Due date`, `Batch quantity`, `Already despatched`, `Ready to despatch`) |
+| Despatch dialog (`DespatchModal.tsx`) | Validation messages | `Quantities must be zero or positive.`, `Enter a quantity for at least one batch.`, `This despatch cannot be more than <maxAllowed>.`, `Despatch date cannot be in the future.` | Section 10.6 |
+| Issue Queue (`MaterialsPage.tsx`) | `Store` column | `Store` is chosen inside the Issue dialog dropdown rather than shown as a table column; table columns are `Order / Job`, `Batch`, `Step`, `Item`, `Required`, `Issued`, `To issue`, `Needed by`, `On hand`, `Actions` | Section 11.4 |
+| Purchase Requests (`MaterialsPage.tsx`) | Drawer & column labels | `Mark ordered` drawer submit button says `Save PO` (drawer title `Mark purchase request ordered`); columns use `PR no` and combined `PO / Supplier` | Section 11.6 |
+
+---
+
+## Stage 7 — Intelligence, Hardening & Go-live
+
+### Modules & Deliverables (Zero Seed Data)
+- **Migration:** `/src/server/db/migrations/007_stage7_intelligence.sql` — adds `duration_suggestions`, `ask_conversations`, `ask_messages`, and D11-scale performance indexes on `operations`, `operation_schedules`, `orders`, `order_lines`, `assignments`, and `alerts`.
+- **Duration learning (Section 15.3):** `/src/server/stage7/durationLearning.ts` — last 90 days, `(machine, step_code)` pairs with >=5 completed ops, median of `actual_minutes / planned_minutes` before speed factor, suggested speed factor = `current / median` (2 dp), nightly `01:00 IST` job, `Apply` allowed **only** on the row with most completed operations (Planner/Admin only, never auto-applied, updates `machines.speed_factor` + writes Audit Log). UI table added to `/src/pages/MachineViewPage.tsx`.
+- **Ask assistant panel (Section 15.5):** `/src/server/stage7/askService.ts` + `/src/components/AskPanel.tsx` (mounted in `/src/components/AppShell.tsx`) — bottom-right **Ask** button opening a `400 px` side panel with textbox, Send, Clear conversation, clickable entity links (`Order ORD-...`, `Machine ...`). Uses server-side `@google/genai` (`ai.interactions.create`, `model: 'gemini-helium'`, `store: false`) with `GEMINI_API_KEY` from Secrets; refuses cleanly with clear message when unset (no fake answers). Strictly read-only, scoped to role and `division_scope`, refuses capital figures for unauthorized roles, wraps DB text in `<UNTRUSTED_DATA>` blocks against prompt injection, retains messages 30 days, logs every question in `audit_logs`.
+- **ERP adapter contract (Section 17.6):** `/src/server/stage7/erpAdapter.ts` — full `ErpAdapter` interface + `DisabledErpAdapter` stub (zero external calls) + `buildErpFailureAlert()` (`A14`).
+- **Protected scheduled jobs & deployment:** `/src/server/stage7/schedulerJobs.ts` + `/src/server/routes/stage7.ts` (`POST /api/internal/jobs/:name`, timing-safe `SCHEDULER_SECRET` check, fails closed `503` if unset, idempotent), `/Dockerfile`, `/.dockerignore`, `/docs/DEPLOYMENT.md`, `/docs/SCREEN_TEXT_REFERENCE.md`, root `GET /health` + `GET /api/health`, and IST schedule hooks in `/server.ts`.
+- **Tests & CI:** `/tests/stage7.intelligence.test.ts` (Alert 18.1 guard, duration learning math, Ask RBAC/capital/division/injection safety, ERP stub, scheduled-job auth protection, security headers, `.xlsm` macro refusal, plus DB integration & D11-scale perf benchmark suite in `TEST_DATABASE_URL`); extended `/tests/api.smoke.db.test.ts` and `/tests/helpers/cleanTestDb.ts`; updated `package.json` (`test:stage7`) and `.github/workflows/stage1-ci.yml`.
+
+### Security Review Summary (Section 19)
+- **Fixed verified issues:**
+  1. `src/server/routes/materials.ts`: replaced local zip regex check with shared strict `scanWorkbookForMacros()` and explicit allowed-extension validation (`.xlsx` / `.csv`).
+  2. `src/server/routes/admin.ts`: enforced `division_scope` filtering on `GET /api/search` for `orders` and `jobs`.
+  3. `src/server/app.ts`: added `Permissions-Policy` and production `Strict-Transport-Security` headers (omitting `X-Frame-Options` for preview compatibility) and exposed root `GET /health`.
+  4. `src/server/auth/middleware.ts`: added periodic pruning of expired entries in `rateLimitMiddleware`.
+- **Verified existing safeguards:** `/docs` returns `404` in dev/prod and is excluded by `.dockerignore`/Dockerfile; Argon2id hashing, 10-char password floor, 5-attempt lockout, `HttpOnly; Secure; SameSite=None; Partitioned` cookies, timing-safe CSRF + `Origin` check, 120 req/min rate limit, parameterized SQL, append-only `audit_logs` trigger, `ex_op_sched_no_machine_overlap` exclusion constraint, and zero secret logging.
+- **Transitive dependency notes (from `bun audit`):** `exceljs@4.4.0` pulls `unzipper@0.10.14` (high advisory on disk extraction; mitigated at runtime because workbooks are parsed strictly in memory via `workbook.xlsx.load(buffer)` and never extracted to disk) and `uuid@8.3.2` (moderate advisory). Recommend tracking upstream `exceljs` updates.
+
+### D11 Scale Performance Benchmark (Section 17.4)
+- Implemented in `tests/stage7.intelligence.test.ts` inside `TEST_DATABASE_URL` (**60 users, 40 machines, 300 employees, 5,000 items, 500 open jobs, 5,000 open operations**) measuring Machine View, Order View, Schedule Board (4 weeks × 40 machines), schedule move validate+save, and R17 recalculation against targets (`< 1.5 s` p95 views, `< 500 ms` move, `< 5 s` R17).
+- **Note:** Because `TEST_DATABASE_URL` is not configured in this local sandbox, real PostgreSQL timings run and report in GitHub Actions (`REQUIRE_DB_TESTS: "1"`).
+

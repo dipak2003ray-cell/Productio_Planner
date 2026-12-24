@@ -1,9 +1,12 @@
+node_modules
+dist
 docs/
 tests/
+.github
+.git
 .env
 .env.*
 !.env.example
-node_modules/
-.git/
-dist/
 *.log
+coverage
+.aistudio

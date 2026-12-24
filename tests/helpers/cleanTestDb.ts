@@ -4,6 +4,9 @@ import { runMigrations } from '../../src/server/db/migrate.js';
 
 const NON_SYSTEM_TABLES = [
   'audit_logs',
+  'ask_messages',
+  'ask_conversations',
+  'duration_suggestions',
   'capital_daily',
   'floor_problem_reports',
   'alert_snoozes',

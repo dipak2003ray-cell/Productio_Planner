@@ -11,6 +11,8 @@ import { runHoldAutoExpiryJob, runHoldEndingSoonAlertJob } from './src/server/or
 import { startPlanningJobWorker } from './src/server/planning/queue.js';
 import { runAlertEvaluator } from './src/server/stage5/service.js';
 import { runDailyCapitalSnapshotJob } from './src/server/stage6/service.js';
+import { runDurationLearningJob } from './src/server/stage7/durationLearning.js';
+import { runAlertDigestJob, runRetentionCleanupJob } from './src/server/stage7/schedulerJobs.js';
 import { toIstDateOnly } from './src/shared/orders.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -41,6 +43,9 @@ async function startServer() {
       setInterval(runHoldChecks, 15 * 60_000).unref();
 
       let lastCapitalSnapIstDate = '';
+      let lastDurationLearningIstDate = '';
+      let lastDigestIstDate = '';
+      let lastRetentionIstDate = '';
       const runPeriodicStage6Jobs = async () => {
         try {
           await runAlertEvaluator({ query });
@@ -51,8 +56,20 @@ async function startServer() {
             lastCapitalSnapIstDate = istDate;
             await runDailyCapitalSnapshotJob();
           }
+          if (istMinOfDay >= 60 && lastDurationLearningIstDate !== istDate) {
+            lastDurationLearningIstDate = istDate;
+            await runDurationLearningJob();
+          }
+          if (istMinOfDay >= 480 && lastDigestIstDate !== istDate) {
+            lastDigestIstDate = istDate;
+            await runAlertDigestJob();
+          }
+          if (istMinOfDay >= 90 && lastRetentionIstDate !== istDate) {
+            lastRetentionIstDate = istDate;
+            await runRetentionCleanupJob();
+          }
         } catch (err) {
-          console.error(JSON.stringify({ level: 'error', msg: 'Stage 6 periodic job failed', detail: err instanceof Error ? err.message : String(err) }));
+          console.error(JSON.stringify({ level: 'error', msg: 'Periodic scheduled job failed', detail: err instanceof Error ? err.message : String(err) }));
         }
       };
       setTimeout(runPeriodicStage6Jobs, 20_000).unref();

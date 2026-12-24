@@ -27,6 +27,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://ci_user:ci_throwaway_password@127.0.0.1:5432/planner_app
       TEST_DATABASE_URL: postgresql://ci_user:ci_throwaway_password@127.0.0.1:5432/planner_test
+      SCHEDULER_SECRET: ci_throwaway_scheduler_secret_0123456789
       REQUIRE_DB_TESTS: "1"
 
     steps:
@@ -52,10 +53,10 @@ jobs:
       - name: Run migrations on app database
         run: npm run migrate
 
-      - name: Run all Stage 1 to Stage 6 tests (fail if any test is skipped)
+      - name: Run all Stage 1 to Stage 7 tests (fail if any test is skipped)
         run: |
           set -o pipefail
-          npx tsx --test --test-concurrency=1 --test-reporter=tap tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts tests/stage3.orders.test.ts tests/stage4.planning.test.ts tests/stage5.control.test.ts tests/stage6.floor_money.test.ts tests/api.smoke.db.test.ts | tee test-output.tap
+          npx tsx --test --test-concurrency=1 --test-reporter=tap tests/stage1.unit.test.ts tests/stage1.db.test.ts tests/stage2.engine.test.ts tests/stage3.orders.test.ts tests/stage4.planning.test.ts tests/stage5.control.test.ts tests/stage6.floor_money.test.ts tests/stage7.intelligence.test.ts tests/api.smoke.db.test.ts | tee test-output.tap
           SKIPPED=$(grep -E '^# skipped ' test-output.tap | awk '{print $3}' || echo "0")
           if [ "${SKIPPED:-0}" != "0" ] || grep -q '# SKIP' test-output.tap; then
             echo "ERROR: One or more tests or suites were skipped. All tests must run."

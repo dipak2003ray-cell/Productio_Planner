@@ -1,13 +1,13 @@
 import { Router } from 'express';
 import multer from 'multer';
 import ExcelJS from 'exceljs';
-import JSZip from 'jszip';
 import { z } from 'zod';
 import { query, withTransaction } from '../db/pool.js';
 import { requireAuth, requireCapability, requireCsrf } from '../auth/middleware.js';
 import { writeAuditLog } from '../audit.js';
 import { HttpError, getNumberSetting } from '../orders/service.js';
 import { refreshTimePhasedMaterials, generatePurchaseRequestNoTx } from '../stage5/service.js';
+import { scanWorkbookForMacros } from '../import/importer.js';
 import { ALERT_MESSAGES } from '../../shared/stage5.js';
 import { toIstDateOnly } from '../../shared/orders.js';
 import { formatIstDateTimeShort } from '../../shared/planning.js';
@@ -30,13 +30,12 @@ function sendErr(res: import('express').Response, err: unknown, next: import('ex
   next(err);
 }
 
-async function hasMacroInXlsx(buffer: Buffer): Promise<boolean> {
-  try {
-    const zip = await JSZip.loadAsync(buffer);
-    return Object.keys(zip.files).some((k) => /vbaProject|macros/i.test(k));
-  } catch {
-    return false;
+async function validateMaterialUpload(file: Express.Multer.File): Promise<string | null> {
+  const lower = (file.originalname || '').toLowerCase();
+  if (!lower.endsWith('.xlsx') && !lower.endsWith('.csv') && !lower.endsWith('.xlsm') && !lower.endsWith('.xlsb') && !lower.endsWith('.xltm')) {
+    return 'Only .xlsx or .csv files are allowed.';
   }
+  return scanWorkbookForMacros(file.buffer, file.originalname || '');
 }
 
 // ============================================================
@@ -737,8 +736,9 @@ async function parseStockImportBuffer(buf: Buffer) {
 materialsRouter.post('/materials/import/check', requireCapability('stock_adjust', 'edit'), upload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) { res.status(422).json({ error: { code: 'missing_file', message: 'Upload an .xlsx file.' } }); return; }
-    if (await hasMacroInXlsx(req.file.buffer)) {
-      res.status(422).json({ error: { code: 'macro_refused', message: 'Macro-enabled files are refused.' } });
+    const macroErr = await validateMaterialUpload(req.file);
+    if (macroErr) {
+      res.status(422).json({ error: { code: 'macro_refused', message: macroErr } });
       return;
     }
     const parsed = await parseStockImportBuffer(req.file.buffer);
@@ -755,8 +755,9 @@ materialsRouter.post('/materials/import/check', requireCapability('stock_adjust'
 materialsRouter.post('/materials/import/commit', requireCapability('stock_adjust', 'edit'), upload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) { res.status(422).json({ error: { code: 'missing_file', message: 'Upload an .xlsx file.' } }); return; }
-    if (await hasMacroInXlsx(req.file.buffer)) {
-      res.status(422).json({ error: { code: 'macro_refused', message: 'Macro-enabled files are refused.' } });
+    const macroErr = await validateMaterialUpload(req.file);
+    if (macroErr) {
+      res.status(422).json({ error: { code: 'macro_refused', message: macroErr } });
       return;
     }
     const parsed = await parseStockImportBuffer(req.file.buffer);

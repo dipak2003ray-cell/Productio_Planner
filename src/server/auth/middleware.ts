@@ -154,6 +154,17 @@ export function requireCapability(capability: Capability, mode: 'view' | 'edit')
 const buckets = new Map<string, number[]>();
 const WINDOW_MS = 60_000;
 const MAX_REQUESTS = 120;
+let lastPruneAt = 0;
+
+function pruneExpiredBuckets(now: number): void {
+  if (now - lastPruneAt < WINDOW_MS && buckets.size < 2000) return;
+  lastPruneAt = now;
+  for (const [key, timestamps] of buckets.entries()) {
+    const fresh = timestamps.filter((t) => now - t < WINDOW_MS);
+    if (fresh.length === 0) buckets.delete(key);
+    else if (fresh.length !== timestamps.length) buckets.set(key, fresh);
+  }
+}
 
 export function rateLimitMiddleware(req: Request, res: Response, next: NextFunction): void {
   const sessionCookie = getSessionCookie(req);
@@ -163,6 +174,7 @@ export function rateLimitMiddleware(req: Request, res: Response, next: NextFunct
       ? `s:${hashToken(sessionCookie).slice(0, 16)}`
       : `ip:${req.ip || 'unknown'}`;
   const now = Date.now();
+  pruneExpiredBuckets(now);
   const hits = (buckets.get(key) || []).filter((t) => now - t < WINDOW_MS);
   if (hits.length >= MAX_REQUESTS) {
     res.status(429).json({

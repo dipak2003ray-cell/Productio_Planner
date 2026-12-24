@@ -11,6 +11,7 @@ import { useAuth } from '../context/AuthContext';
 import { apiFetch } from '../lib/api';
 import { Drawer } from './Drawer';
 import { AlertsDrawer } from './AlertsDrawer';
+import { AskPanel } from './AskPanel';
 
 interface SearchResult {
   orders: { id: string; code: string; name: string }[];
@@ -468,7 +469,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               </div>
               <div className="mt-1 flex items-center gap-1.5">
                 <Sliders className="w-3 h-3" />
-                <span>Stage 6 · Shop Floor &amp; Money</span>
+                <span>Stage 7 · Intelligence &amp; Go-live</span>
               </div>
             </div>
           )}
@@ -514,6 +515,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         onClose={() => setShowAlerts(false)}
         onCountsChange={(c) => setAlertCounts({ critical: c.critical, warning: c.warning })}
       />
+
+      {/* Ask Assistant side panel (Section 15.5) */}
+      <AskPanel />
 
       {/* Change password drawer */}
       <Drawer

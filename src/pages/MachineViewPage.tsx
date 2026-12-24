@@ -92,6 +92,23 @@ export function MachineViewPage() {
   const [showCompleted, setShowCompleted] = useState(false);
   const [drawerOpId, setDrawerOpId] = useState<string | null>(null);
   const [showAutoPlan, setShowAutoPlan] = useState(false);
+  const [speedSuggestions, setSpeedSuggestions] = useState<{
+    current_speed_factor: number;
+    note: string;
+    can_apply: boolean;
+    items: Array<{
+      id: string;
+      step_code: string;
+      routing_step_name: string;
+      completed_count: number;
+      median_ratio: number;
+      current_speed_factor: number;
+      suggested_speed_factor: number;
+      apply_allowed: boolean;
+      applied_at: string | null;
+    }>;
+  } | null>(null);
+  const [applyingSuggestionId, setApplyingSuggestionId] = useState<string | null>(null);
   const [showDtDrawer, setShowDtDrawer] = useState(false);
   const [dtForm, setDtForm] = useState({
     reason: 'Breakdown',
@@ -124,11 +141,54 @@ export function MachineViewPage() {
       const res = await apiFetch<MachineViewData>(`/api/machines/${encodeURIComponent(code)}/view?${qs}`);
       setData(res);
       setMachines(res.all_machines || []);
+      if (res.machine?.id) {
+        apiFetch<{
+          current_speed_factor: number;
+          note: string;
+          can_apply: boolean;
+          items: Array<{
+            id: string;
+            step_code: string;
+            routing_step_name: string;
+            completed_count: number;
+            median_ratio: number;
+            current_speed_factor: number;
+            suggested_speed_factor: number;
+            apply_allowed: boolean;
+            applied_at: string | null;
+          }>;
+        }>(`/api/machines/${encodeURIComponent(res.machine.id)}/duration-suggestions`)
+          .then(setSpeedSuggestions)
+          .catch(() => setSpeedSuggestions(null));
+      } else {
+        setSpeedSuggestions(null);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to load machine view.', 'error');
       setData(null);
+      setSpeedSuggestions(null);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleApplySpeedFactor = async (suggestionId: string) => {
+    if (!data?.machine?.id) return;
+    setApplyingSuggestionId(suggestionId);
+    try {
+      const res = await apiFetch<{ previous_speed_factor: number; new_speed_factor: number }>(
+        `/api/machines/${encodeURIComponent(data.machine.id)}/apply-speed-factor`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ suggestion_id: suggestionId }),
+        },
+      );
+      showToast(`Speed factor updated from ${res.previous_speed_factor.toFixed(2)} to ${res.new_speed_factor.toFixed(2)}.`);
+      if (machineCode) await loadView(machineCode);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to apply speed factor.', 'error');
+    } finally {
+      setApplyingSuggestionId(null);
     }
   };
 
@@ -505,6 +565,76 @@ export function MachineViewPage() {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {/* Suggested speed factor (Section 15.3 Duration learning) */}
+      {data && (
+        <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+            <div className="font-semibold">Suggested speed factor</div>
+            <div className="text-[11px] text-[var(--mu)]">
+              Current speed factor:{' '}
+              <span className="tabular-nums font-semibold text-[var(--ink)]">
+                {(speedSuggestions?.current_speed_factor ?? 1).toFixed(2)}
+              </span>
+            </div>
+          </div>
+          {!speedSuggestions || speedSuggestions.items.length === 0 ? (
+            <div className="text-[var(--mu)]">
+              No duration learning suggestions yet. Suggestions appear after the nightly job finds at least 5 completed operations for a routing step in the last 90 days.
+            </div>
+          ) : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-[var(--ln)] text-[11px] text-[var(--mu)]">
+                      <th className="py-1.5 pr-3">Routing step</th>
+                      <th className="py-1.5 pr-3 text-right">Completed</th>
+                      <th className="py-1.5 pr-3 text-right">Median ratio</th>
+                      <th className="py-1.5 pr-3 text-right">Current speed factor</th>
+                      <th className="py-1.5 pr-3 text-right">Suggested speed factor</th>
+                      <th className="py-1.5 text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--ln)]">
+                    {speedSuggestions.items.map((row) => (
+                      <tr key={row.id}>
+                        <td className="py-1.5 pr-3">
+                          <span className="font-num font-semibold">{row.step_code}</span>{' '}
+                          <span className="text-[var(--mu)]">{row.routing_step_name}</span>
+                        </td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{row.completed_count}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{row.median_ratio.toFixed(2)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums">{row.current_speed_factor.toFixed(2)}</td>
+                        <td className="py-1.5 pr-3 text-right tabular-nums font-semibold">{row.suggested_speed_factor.toFixed(2)}</td>
+                        <td className="py-1.5 text-right">
+                          {speedSuggestions.can_apply && row.apply_allowed ? (
+                            <button
+                              type="button"
+                              disabled={applyingSuggestionId === row.id}
+                              onClick={() => handleApplySpeedFactor(row.id)}
+                              className="px-2.5 py-1 rounded bg-[var(--ac)] text-[var(--ac-ink)] font-semibold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                            >
+                              {applyingSuggestionId === row.id ? 'Applying...' : 'Apply'}
+                            </button>
+                          ) : row.applied_at ? (
+                            <span className="text-[11px] text-[var(--ok)]">Applied</span>
+                          ) : (
+                            <span className="text-[11px] text-[var(--mu)]">—</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="mt-2 mb-0 text-[11px] text-[var(--mu)]">
+                {speedSuggestions.note} Only the row with the most completed operations shows Apply.
+              </p>
+            </>
+          )}
         </div>
       )}
 

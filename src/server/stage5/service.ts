@@ -1146,7 +1146,7 @@ export async function runAlertEvaluator(
   );
   for (const ov of overrunRes.rows) {
     const elapsedMin = Math.round((now.getTime() - new Date(ov.actual_start).getTime()) / 60_000);
-    if (elapsedMin > ov.planned_minutes) {
+    if (elapsedMin > ov.planned_minutes * 1.3) {
       const pct = Math.max(1, Math.round(((elapsedMin - ov.planned_minutes) / Math.max(1, ov.planned_minutes)) * 100));
       desired.push({
         alert_type: 'A07',
@@ -1161,8 +1161,8 @@ export async function runAlertEvaluator(
     }
   }
 
-  // A10: Order line completed waiting for despatch > despatch_prep_days
-  const despPrepDays = numSetting(settings, 'despatch_prep_days', 2);
+  // A10: Order line completed waiting for despatch > 2 days (Section 18.1)
+  const despPrepDays = 2;
   const waitDespRes = await runner.query<{
     order_line_id: string;
     order_id: string;
