@@ -558,7 +558,8 @@ export function ScheduleBoardPage() {
                 const qs = new URLSearchParams({ from: fromDate, days: String(days), format: 'csv' });
                 if (scenarioId) qs.set('scenario_id', scenarioId);
                 if (planDeptId) qs.set('department_id', planDeptId);
-                downloadWithAuth(`/api/schedule/day-plan?${qs}`, `day-plan-${fromDate}.csv`);
+                downloadWithAuth(`/api/schedule/day-plan?${qs}`, `day-plan-${fromDate}.csv`)
+                  .catch((err) => showToast(err instanceof Error ? err.message : 'Download failed.', 'error'));
               }}
               className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
             >
@@ -570,7 +571,8 @@ export function ScheduleBoardPage() {
                 const qs = new URLSearchParams({ from: fromDate, days: String(days), format: 'pdf' });
                 if (scenarioId) qs.set('scenario_id', scenarioId);
                 if (planDeptId) qs.set('department_id', planDeptId);
-                downloadWithAuth(`/api/schedule/day-plan?${qs}`, `day-plan-${fromDate}.pdf`);
+                downloadWithAuth(`/api/schedule/day-plan?${qs}`, `day-plan-${fromDate}.pdf`)
+                  .catch((err) => showToast(err instanceof Error ? err.message : 'Download failed.', 'error'));
               }}
               className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
             >
@@ -597,7 +599,8 @@ export function ScheduleBoardPage() {
                 if (scenarioId) sq.set('scenario_id', scenarioId);
                 if (planDeptId) sq.set('department_id', planDeptId);
                 if (shiftConstraintOnly) sq.set('constraint_only', 'true');
-                downloadWithAuth(`/api/schedule/shift-plan?${sq}`, `shift-plan-${fromDate}-${effShift}.csv`);
+                downloadWithAuth(`/api/schedule/shift-plan?${sq}`, `shift-plan-${fromDate}-${effShift}.csv`)
+                  .catch((err) => showToast(err instanceof Error ? err.message : 'Download failed.', 'error'));
               }}
               className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
             >
@@ -611,7 +614,8 @@ export function ScheduleBoardPage() {
                 if (scenarioId) sq.set('scenario_id', scenarioId);
                 if (planDeptId) sq.set('department_id', planDeptId);
                 if (shiftConstraintOnly) sq.set('constraint_only', 'true');
-                downloadWithAuth(`/api/schedule/shift-plan?${sq}`, `shift-plan-${fromDate}-${effShift}.pdf`);
+                downloadWithAuth(`/api/schedule/shift-plan?${sq}`, `shift-plan-${fromDate}-${effShift}.pdf`)
+                  .catch((err) => showToast(err instanceof Error ? err.message : 'Download failed.', 'error'));
               }}
               className="h-8 px-2 border border-[var(--ln)] rounded hover:bg-[var(--muted-bg)] inline-flex items-center gap-1 cursor-pointer"
             >

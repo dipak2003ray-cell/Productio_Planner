@@ -29,6 +29,11 @@ function sendErr(res: Response, err: unknown, next: NextFunction) {
   next(err);
 }
 
+function csvCell(v: unknown): string {
+  const s = v === null || v === undefined ? '' : String(v);
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
 function parseFilters(req: Request) {
   return {
     period: typeof req.query.period === 'string' ? req.query.period : undefined,
@@ -65,6 +70,53 @@ metricsRouter.get('/orders/:orderNo/capital', ...guard, async (req, res, next) =
     }
     const data = await getOrderCapitalDetail(String(req.params.orderNo));
     res.json(data);
+  } catch (err) {
+    sendErr(res, err, next);
+  }
+});
+
+// GET /api/orders/:orderNo/capital/export.csv (RBAC + Audit Log per 4.12 & T16)
+metricsRouter.get('/orders/:orderNo/capital/export.csv', ...guard, async (req, res, next) => {
+  try {
+    if (!canView(req.user!.role, 'capital')) {
+      res.status(403).json({ error: { code: 'forbidden', message: 'You do not have access.' } });
+      return;
+    }
+    const orderNo = String(req.params.orderNo);
+    const data = await getOrderCapitalDetail(orderNo);
+    const headers = [
+      'Date',
+      'Material issued (RM)',
+      'Labour and machine (Conv)',
+      'Less despatched (Cost x Desp)',
+      'Capital blocked (V)',
+      'of which Finished goods waiting',
+      'of which Work in progress',
+      'Advance',
+      'Net capital blocked',
+    ];
+    const rows = data.daily.map((d) => [
+      d.date,
+      (d.rm_paise / 100).toFixed(2),
+      (d.conv_paise / 100).toFixed(2),
+      (d.despatched_paise / 100).toFixed(2),
+      (d.blocked_paise / 100).toFixed(2),
+      (d.fg_waiting_paise / 100).toFixed(2),
+      (d.wip_paise / 100).toFixed(2),
+      (d.advance_paise / 100).toFixed(2),
+      (d.net_paise / 100).toFixed(2),
+    ]);
+    const csv = [headers.map(csvCell).join(','), ...rows.map((r) => r.map(csvCell).join(','))].join('\n');
+    await writeAuditLog({
+      userId: req.user!.id,
+      entity: 'order_capital',
+      entityId: orderNo,
+      action: 'Export',
+      after: { format: 'csv', rows: rows.length },
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="capital-${orderNo}.csv"`);
+    res.send(csv);
   } catch (err) {
     sendErr(res, err, next);
   }
@@ -156,6 +208,131 @@ metricsRouter.get('/metrics/constraint', ...guard, async (req, res, next) => {
     }
     const data = await getMetricsConstraint(parseFilters(req));
     res.json(data);
+  } catch (err) {
+    sendErr(res, err, next);
+  }
+});
+
+// GET /api/metrics/:tab/export.csv (RBAC + Audit Log per 4.12 & Section 13)
+metricsRouter.get('/metrics/:tab/export.csv', ...guard, requireCapability('metrics', 'view'), async (req, res, next) => {
+  try {
+    const tab = String(req.params.tab);
+    const subtab = typeof req.query.subtab === 'string' ? req.query.subtab : '';
+    if (tab === 'capital' && !canView(req.user!.role, 'capital')) {
+      res.status(403).json({ error: { code: 'forbidden', message: 'You do not have access.' } });
+      return;
+    }
+    if (tab === 'constraint' && !canView(req.user!.role, 'metrics_constraint')) {
+      res.status(403).json({ error: { code: 'forbidden', message: 'You do not have access.' } });
+      return;
+    }
+
+    const filters = parseFilters(req);
+    let filename = `metrics-${tab}.csv`;
+    let headers: string[] = [];
+    let rows: Array<Array<string | number | boolean | null | undefined>> = [];
+
+    if (tab === 'lead-time') {
+      const d = await getMetricsLeadTime(filters);
+      if (subtab === 'batches') {
+        filename = 'lead-time-batches.csv';
+        headers = ['Batch', 'Order', 'Due Date', 'Despatched', 'OTD Days'];
+        rows = d.batches.items.map((b) => [b.batch_code, b.order_no, b.due_date, b.despatched, b.otd_days]);
+      } else {
+        filename = 'lead-time-orders.csv';
+        headers = ['Order', 'Customer', 'Division', 'Confirmed', 'Released', 'First Start', 'Last Op End', 'Last Despatch', 'S1', 'S2', 'S3', 'S4', 'OTD Days', 'Target Days', 'Delay Days'];
+        rows = d.orders.items.map((o) => [
+          o.order_no,
+          o.customer.name,
+          o.division.name,
+          o.confirmed,
+          o.released ?? '',
+          o.first_start ?? '',
+          o.last_op_end ?? '',
+          o.last_despatch,
+          o.s1,
+          o.s2,
+          o.s3,
+          o.s4,
+          o.otd_days,
+          o.target_days,
+          o.delay_days,
+        ]);
+      }
+    } else if (tab === 'capital') {
+      const d = await getMetricsCapital(filters);
+      if (subtab === 'ageing') {
+        filename = 'capital-ageing.csv';
+        headers = ['Age Bucket (days)', 'Open Orders', 'Blocked Capital (INR)'];
+        rows = d.ageing.map((a) => [a.bucket, a.orders, (a.blocked_paise / 100).toFixed(2)]);
+      } else if (subtab === 'customer' || subtab === 'division' || subtab === 'family') {
+        filename = `capital-by-${subtab}.csv`;
+        const splitRows = subtab === 'customer' ? d.by_customer : subtab === 'division' ? d.by_division : d.by_family;
+        headers = ['Name', 'Avg Blocked (INR)', 'Peak (INR)', 'Capital-days (INR)', 'Cost of Capital (INR)', 'Share %'];
+        rows = splitRows.map((r) => [
+          r.name,
+          (r.avg_blocked_paise / 100).toFixed(2),
+          (r.peak_paise / 100).toFixed(2),
+          (r.capital_days / 100).toFixed(2),
+          (r.cost_of_capital_paise / 100).toFixed(2),
+          r.share_pct,
+        ]);
+      } else {
+        filename = 'capital-by-order.csv';
+        headers = ['Order', 'Customer', 'First Issue', 'End Date', 'Days Blocked', 'Avg Blocked (INR)', 'Peak (INR)', 'Cost of Capital (INR)', 'Idle RM (INR)'];
+        rows = d.by_order.map((o) => [
+          o.order_no,
+          o.customer_name,
+          o.first_issue_date,
+          o.end_date,
+          o.days_blocked,
+          (o.avg_blocked_paise / 100).toFixed(2),
+          (o.peak_paise / 100).toFixed(2),
+          (o.cost_of_capital_paise / 100).toFixed(2),
+          (o.idle_rm_paise / 100).toFixed(2),
+        ]);
+      }
+    } else if (tab === 'delivery') {
+      const d = await getMetricsDelivery(filters);
+      filename = 'late-batches.csv';
+      headers = ['Order', 'Batch', 'Item', 'Due', 'Despatched', 'Delay Days', 'Reason'];
+      rows = d.late.map((l) => [l.order_no, l.batch_code, l.item.name, l.due, l.despatched || 'Not yet', l.delay_days, l.reason]);
+    } else if (tab === 'machines') {
+      const d = await getMetricsMachines(filters);
+      filename = 'machines-oee.csv';
+      headers = ['Code', 'Machine', 'Utilisation %', 'Availability %', 'Performance %', 'Quality %', 'Measured OEE %', 'Planning OEE %', 'Downtime (h)', 'Late Ops'];
+      rows = d.rows.map((r) => [r.machine.code, r.machine.name, r.utilisation_pct, r.availability_pct, r.performance_pct, r.quality_pct, r.oee_pct, r.planning_oee_pct, r.downtime_h, r.late_operations]);
+    } else if (tab === 'people') {
+      const d = await getMetricsPeople(filters);
+      filename = 'people-metrics.csv';
+      headers = ['Code', 'Name', 'Booked Hours', 'Utilisation %', 'Operations Done', 'Qty Done'];
+      rows = d.rows.map((r) => [r.employee.code, r.employee.name, r.booked_h, r.utilisation_pct, r.operations_done, r.qty_done]);
+    } else if (tab === 'materials') {
+      const d = await getMetricsMaterials(filters);
+      filename = 'materials-metrics.csv';
+      headers = ['Item Code', 'Item Name', 'Unit', 'Shortage Days', 'Orders Delayed', 'Days of Cover', 'Idle Issued Value (INR)'];
+      rows = d.rows.map((r) => [r.item.code, r.item.name, r.item.uom, r.shortage_days, r.orders_delayed, r.avg_days_of_cover, (r.idle_issued_paise / 100).toFixed(2)]);
+    } else if (tab === 'constraint') {
+      const d = await getMetricsConstraint(filters);
+      filename = 'constraint-throughput.csv';
+      headers = ['Batch', 'Throughput (INR)', 'Constraint Min', 'T per Constraint Hour (INR)'];
+      rows = d.by_batch.map((b) => [b.batch_code, (b.throughput_paise / 100).toFixed(2), b.constraint_minutes, b.per_constraint_hour_paise !== null ? (b.per_constraint_hour_paise / 100).toFixed(2) : '']);
+    } else {
+      res.status(404).json({ error: { code: 'not_found', message: 'Unknown metrics tab.' } });
+      return;
+    }
+
+    const csv = [headers.map(csvCell).join(','), ...rows.map((r) => r.map(csvCell).join(','))].join('\n');
+    await writeAuditLog({
+      userId: req.user!.id,
+      entity: 'metrics',
+      entityId: subtab ? `${tab}:${subtab}` : tab,
+      action: 'Export',
+      after: { tab, subtab: subtab || null, format: 'csv', filters, rows: rows.length },
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(csv);
   } catch (err) {
     sendErr(res, err, next);
   }

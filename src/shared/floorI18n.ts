@@ -11,7 +11,9 @@ export interface FloorStrings {
   today: string;
   nextShift: string;
   refresh: string;
+  loading: string;
   languageLabel: string;
+  statuses: Record<string, string>;
   noEmployeeLinked: string;
   noJobsToday: string;
   noJobsNextShift: string;
@@ -70,7 +72,15 @@ const EN: FloorStrings = {
   today: 'Today',
   nextShift: 'Next shift',
   refresh: 'Refresh',
+  loading: 'Loading...',
   languageLabel: 'Language',
+  statuses: {
+    Scheduled: 'Scheduled',
+    Ready: 'Ready',
+    Running: 'Running',
+    Paused: 'Paused',
+    Completed: 'Completed',
+  },
   noEmployeeLinked: 'Your account is not linked to an employee profile. Contact an Admin.',
   noJobsToday: 'No operations assigned for today.',
   noJobsNextShift: 'No operations assigned for the next shift.',
@@ -151,7 +161,15 @@ const HI: FloorStrings = {
   today: 'आज',
   nextShift: 'अगली शिफ्ट',
   refresh: 'रीफ़्रेश करें',
+  loading: 'लोड हो रहा है...',
   languageLabel: 'भाषा',
+  statuses: {
+    Scheduled: 'निर्धारित',
+    Ready: 'तैयार',
+    Running: 'चालू',
+    Paused: 'रुका हुआ',
+    Completed: 'पूरा हुआ',
+  },
   noEmployeeLinked: 'आपका खाता किसी कर्मचारी से जुड़ा नहीं है। एडमिन से संपर्क करें।',
   noJobsToday: 'आज के लिए कोई कार्य आवंटित नहीं है।',
   noJobsNextShift: 'अगली शिफ्ट के लिए कोई कार्य आवंटित नहीं है।',
@@ -232,7 +250,15 @@ const BN: FloorStrings = {
   today: 'আজ',
   nextShift: 'পরবর্তী শিফট',
   refresh: 'রিফ্রেশ করুন',
+  loading: 'লোড হচ্ছে...',
   languageLabel: 'ভাষা',
+  statuses: {
+    Scheduled: 'নির্ধারিত',
+    Ready: 'প্রস্তুত',
+    Running: 'চলছে',
+    Paused: 'বিরতিতে',
+    Completed: 'সম্পন্ন',
+  },
   noEmployeeLinked: 'আপনার অ্যাকাউন্ট কোনো কর্মচারীর সাথে যুক্ত নয়। অ্যাডমিনের সাথে যোগাযোগ করুন।',
   noJobsToday: 'আজকের জন্য কোনো কাজ নির্ধারিত নেই।',
   noJobsNextShift: 'পরবর্তী শিফটের জন্য কোনো কাজ নির্ধারিত নেই।',
@@ -324,6 +350,7 @@ export function getFloorStrings(lang: OperatorLang | string | null | undefined):
   return {
     ...EN,
     ...dict,
+    statuses: { ...EN.statuses, ...(dict.statuses || {}) },
     pauseReasons: { ...EN.pauseReasons, ...(dict.pauseReasons || {}) },
     problemTypes: { ...EN.problemTypes, ...(dict.problemTypes || {}) },
     apiErrors: { ...EN.apiErrors, ...(dict.apiErrors || {}) },

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { Edit, Play, UserPlus, Split, Merge, CheckCircle2, Truck, Trash2, Download } from 'lucide-react';
-import { apiFetch, exportRowsToCsv } from '../lib/api';
+import { apiFetch, downloadWithAuth } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { VirtualGantt, type GanttBar, type GanttRow } from '../components/VirtualGantt';
 import { OperationDrawer } from '../components/OperationDrawer';
@@ -548,7 +548,7 @@ export function OrderViewPage() {
 
       {/* Tabs */}
       <div className="flex flex-wrap gap-1 border-b border-[var(--ln)] text-xs">
-        {TABS.filter((t) => t !== 'materials' || canView('materials')).map((t) => (
+        {TABS.filter((t) => (t !== 'materials' || canView('materials')) && (t !== 'capital' || canCapital)).map((t) => (
           <button
             key={t}
             type="button"
@@ -1108,33 +1108,14 @@ export function OrderViewPage() {
                   <span className="font-semibold">Daily Cost &amp; Capital Blocked</span>
                   <button
                     type="button"
-                    onClick={() =>
-                      exportRowsToCsv(
+                    onClick={() => {
+                      downloadWithAuth(
+                        `/api/orders/${encodeURIComponent(order.order_no)}/capital/export.csv`,
                         `capital-${order.order_no}.csv`,
-                        [
-                          'Date',
-                          'Material issued (RM)',
-                          'Labour and machine (Conv)',
-                          'Less despatched (Cost x Desp)',
-                          'Capital blocked (V)',
-                          'of which Finished goods waiting',
-                          'of which Work in progress',
-                          'Advance',
-                          'Net capital blocked',
-                        ],
-                        capitalData.daily.map((d) => [
-                          d.date,
-                          (d.rm_paise / 100).toFixed(2),
-                          (d.conv_paise / 100).toFixed(2),
-                          (d.despatched_paise / 100).toFixed(2),
-                          (d.blocked_paise / 100).toFixed(2),
-                          (d.fg_waiting_paise / 100).toFixed(2),
-                          (d.wip_paise / 100).toFixed(2),
-                          (d.advance_paise / 100).toFixed(2),
-                          (d.net_paise / 100).toFixed(2),
-                        ]),
                       )
-                    }
+                        .then(() => showToast('CSV exported.'))
+                        .catch((err) => showToast(err instanceof Error ? err.message : 'Export CSV failed.', 'error'));
+                    }}
                     className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> Export CSV

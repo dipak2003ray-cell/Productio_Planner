@@ -909,6 +909,14 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     );
     assert.equal(dspDel.status, 204);
 
+    const overDesp = await req(
+      'POST',
+      `/api/orders/${ordS6No}/despatches`,
+      adminC,
+      { despatch_date: todayIst, lines: [{ batch_id: batchS6Id, qty: 25 }] },
+    );
+    assert.equal(overDesp.status, 422);
+
     const dspFull = await checkRoute(adminC, 'POST', `/api/orders/${ordS6No}/despatches`, {
       despatch_date: todayIst,
       lines: [{ batch_id: batchS6Id, qty: 10 }],
@@ -918,11 +926,21 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     assert.equal(closeRes.status, 200);
 
     // Dashboard & Section 13 metrics + T16 capital RBAC
-    assert.equal((await checkRoute(adminC, 'GET', '/api/dashboard?period=30d')).status, 200);
+    const salesDash = await checkRoute(salesUser, 'GET', '/api/dashboard?period=30d');
+    assert.equal(salesDash.status, 200);
+    assert.equal((salesDash.json.tiles as { avg_capital_blocked_paise?: unknown })?.avg_capital_blocked_paise, null);
+    const finDash = await checkRoute(financeUser, 'GET', '/api/dashboard?period=30d');
+    assert.equal(finDash.status, 200);
+    assert.equal(typeof (finDash.json.tiles as { avg_capital_blocked_paise?: unknown })?.avg_capital_blocked_paise, 'number');
+
     const salesCap = await req('GET', `/api/orders/${ordS6No}/capital`, salesUser);
     assert.equal(salesCap.status, 403);
     assert.equal((salesCap.json.error as { message?: string })?.message, 'You do not have access.');
+    const salesCapCsv = await req('GET', `/api/orders/${ordS6No}/capital/export.csv`, salesUser);
+    assert.equal(salesCapCsv.status, 403);
     assert.equal((await checkRoute(financeUser, 'GET', `/api/orders/${ordS6No}/capital`)).status, 200);
+    assert.equal((await checkRoute(financeUser, 'GET', `/api/orders/${ordS6No}/capital/export.csv`)).status, 200);
+    assert.equal((await req('GET', '/api/metrics/capital/export.csv?period=30d', salesUser)).status, 403);
 
     for (const mPath of [
       '/api/metrics/filters',
@@ -933,6 +951,9 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       '/api/metrics/people?period=30d',
       '/api/metrics/materials?period=30d',
       '/api/metrics/constraint?period=30d',
+      '/api/metrics/lead-time/export.csv?period=30d',
+      '/api/metrics/capital/export.csv?period=30d&subtab=ageing',
+      '/api/metrics/delivery/export.csv?period=30d',
       '/api/metrics/lead-time/export.pdf?period=30d',
     ]) {
       const mRes = await checkRoute(financeUser, 'GET', mPath);

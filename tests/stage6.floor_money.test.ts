@@ -28,6 +28,7 @@ import {
   getFloorStrings,
   translateFloorApiError,
 } from '../src/shared/floorI18n.js';
+import { apiFetch } from '../src/lib/api.js';
 import { computeShiftTargets } from '../src/shared/planning.js';
 import { buildPdfBuffer } from '../src/server/pdf.js';
 import { createApiApp } from '../src/server/app.js';
@@ -336,6 +337,12 @@ describe('Stage 6 — Pure Math & Spec Acceptance Tests (T21–T26, T40, T41, T8
       assert.ok(hi.apiErrors[k], `Missing hi apiErrors.${k}`);
       assert.ok(bn.apiErrors[k], `Missing bn apiErrors.${k}`);
     }
+    for (const k of Object.keys(en.statuses)) {
+      assert.ok(hi.statuses[k] && hi.statuses[k] !== en.statuses[k], `Missing or untranslated hi statuses.${k}`);
+      assert.ok(bn.statuses[k] && bn.statuses[k] !== en.statuses[k], `Missing or untranslated bn statuses.${k}`);
+    }
+    assert.notEqual(hi.loading, en.loading);
+    assert.notEqual(bn.loading, en.loading);
     assert.equal(
       translateFloorApiError('en', 'waiting_for_material', 'fallback'),
       'Waiting for material',
@@ -344,6 +351,24 @@ describe('Stage 6 — Pure Math & Spec Acceptance Tests (T21–T26, T40, T41, T8
       formatFloorTemplate(en.stepCompletedNext, { nextOp: 'Milling', machine: 'VMC-1' }),
       'Step completed. Next: Milling on VMC-1.',
     );
+  });
+
+  it('apiFetch handles 204 No Content empty responses without trying to parse JSON', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(null, {
+        status: 204,
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch;
+    try {
+      const result = await apiFetch<void>('/api/despatches/00000000-0000-0000-0000-000000000001', {
+        method: 'DELETE',
+        body: JSON.stringify({ reason: 'Reverse test' }),
+      });
+      assert.equal(result, undefined);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   it('PDF generator produces valid multi-section %PDF-1.4 documents for portrait & landscape reports', () => {
@@ -864,6 +889,88 @@ describe('Stage 6 — DB Integration (T13–T16, T39, T45, Daily Capital & PDF/D
         const langRes = await call(unlinkedOp, 'PUT', '/api/me/language', { language: 'hi' });
         assert.equal(langRes.status, 200);
         assert.equal(langRes.json.language, 'hi');
+
+        // Two-operator strict isolation & close_short despatch cap via HTTP
+        const scenId = (await query<{ id: string }>(`SELECT id FROM scenarios WHERE is_live = true LIMIT 1`)).rows[0].id;
+        const deptId = (await query<{ id: string }>(`INSERT INTO departments (code, name, division_id) VALUES ('H6-DP', 'HTTP Dept', $1) RETURNING id`, [divId])).rows[0].id;
+        const calId = (await query<{ id: string }>(`INSERT INTO shift_calendars (code, name) VALUES ('H6-CAL', 'HTTP Cal') RETURNING id`)).rows[0].id;
+        for (let wd = 0; wd < 7; wd++) {
+          await query(`INSERT INTO shifts (calendar_id, shift_code, weekday, start_time, end_time) VALUES ($1, 'A', $2, '00:00', '23:59')`, [calId, wd]);
+        }
+        const skillId = (await query<{ id: string }>(`INSERT INTO skills (code, name) VALUES ('H6-SK', 'HTTP Skill') RETURNING id`)).rows[0].id;
+        const mgId = (await query<{ id: string }>(`INSERT INTO machine_groups (code, name, division_id) VALUES ('H6-MG', 'HTTP MG', $1) RETURNING id`, [divId])).rows[0].id;
+        const m1Id = (await query<{ id: string }>(`INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, hourly_cost_paise, status) VALUES ('H6-M1', 'HTTP M1', $1, $2, $3, 100000, 'Available') RETURNING id`, [mgId, deptId, calId])).rows[0].id;
+        const m2Id = (await query<{ id: string }>(`INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, hourly_cost_paise, status) VALUES ('H6-M2', 'HTTP M2', $1, $2, $3, 100000, 'Available') RETURNING id`, [mgId, deptId, calId])).rows[0].id;
+        const emp1Id = (await query<{ id: string }>(`INSERT INTO employees (code, name, division_id, department_id, calendar_id, hourly_cost_paise, status) VALUES ('H6-E1', 'HTTP Op 1', $1, $2, $3, 50000, 'Active') RETURNING id`, [divId, deptId, calId])).rows[0].id;
+        const emp2Id = (await query<{ id: string }>(`INSERT INTO employees (code, name, division_id, department_id, calendar_id, hourly_cost_paise, status) VALUES ('H6-E2', 'HTTP Op 2', $1, $2, $3, 50000, 'Active') RETURNING id`, [divId, deptId, calId])).rows[0].id;
+        const opUser1 = await makeSession('Operator', emp1Id);
+        const opUser2 = await makeSession('Operator', emp2Id);
+
+        const job2Id = (await query<{ id: string }>(
+          `INSERT INTO jobs (job_no, order_line_id, qty, due_date, status, released_at, created_by, updated_by)
+           SELECT 'H6-J1', id, 100, CURRENT_DATE + 1, 'Released', now(), $2, $2 FROM order_lines WHERE order_id = $1 LIMIT 1 RETURNING id`,
+          [ordId, admin.id],
+        )).rows[0].id;
+        const b1Id = (await query<{ id: string }>(
+          `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status, created_by, updated_by)
+           VALUES ($1, 1, 'H6-B1', 100, CURRENT_DATE + 1, 'Released', $2, $2) RETURNING id`,
+          [job2Id, admin.id],
+        )).rows[0].id;
+        const op1Id = (await query<{ id: string }>(
+          `INSERT INTO operations (batch_id, step_code, routing_seq, name, machine_group_id, planned_minutes, input_qty, output_qty, status, created_by, updated_by)
+           VALUES ($1, 'S10', 10, 'Op For E1', $2, 60, 100, 100, 'Ready', $3, $3) RETURNING id`,
+          [b1Id, mgId, admin.id],
+        )).rows[0].id;
+        const op2Id = (await query<{ id: string }>(
+          `INSERT INTO operations (batch_id, step_code, routing_seq, name, machine_group_id, planned_minutes, input_qty, output_qty, status, created_by, updated_by)
+           VALUES ($1, 'S20', 20, 'Op For E2', $2, 60, 100, 100, 'Ready', $3, $3) RETURNING id`,
+          [b1Id, mgId, admin.id],
+        )).rows[0].id;
+        await query(
+          `INSERT INTO operation_schedules (operation_id, scenario_id, machine_id, planned_start, planned_end)
+           VALUES ($1, $3, $4, now(), now() + interval '1 hour'), ($2, $3, $5, now(), now() + interval '1 hour')`,
+          [op1Id, op2Id, scenId, m1Id, m2Id],
+        );
+        await query(
+          `INSERT INTO assignments (operation_id, scenario_id, skill_id, employee_id, role, created_by, updated_by)
+           VALUES ($1, $3, $4, $5, 'Operator', $7, $7), ($2, $3, $4, $6, 'Operator', $7, $7)`,
+          [op1Id, op2Id, scenId, skillId, emp1Id, emp2Id, admin.id],
+        );
+
+        const jobs1 = await call(opUser1, 'GET', '/api/floor/my-jobs?range=today');
+        assert.equal(jobs1.status, 200);
+        const ids1 = ((jobs1.json.items as Array<{ operation_id: string }>) || []).map((x) => x.operation_id);
+        assert.deepEqual(ids1, [op1Id]);
+        const jobs2 = await call(opUser2, 'GET', '/api/floor/my-jobs?range=today');
+        assert.equal(jobs2.status, 200);
+        const ids2 = ((jobs2.json.items as Array<{ operation_id: string }>) || []).map((x) => x.operation_id);
+        assert.deepEqual(ids2, [op2Id]);
+        const crossStart = await call(opUser2, 'POST', `/api/operations/${op1Id}/start`, {});
+        assert.equal(crossStart.status, 403);
+
+        // close_short at 80 out of 100 caps ready_to_despatch at 80
+        assert.equal((await call(opUser1, 'POST', `/api/operations/${op1Id}/start`, {})).status, 201);
+        assert.equal((await call(opUser1, 'POST', `/api/operations/${op1Id}/complete`, { qty_done: 80, qty_scrap: 0, close_short: true })).status, 201);
+        assert.equal((await call(opUser2, 'POST', `/api/operations/${op2Id}/start`, {})).status, 201);
+        assert.equal((await call(opUser2, 'POST', `/api/operations/${op2Id}/complete`, { qty_done: 80, qty_scrap: 0, close_short: true })).status, 201);
+
+        const despCtx = await call(admin, 'GET', '/api/orders/H6-ORD-1/despatches');
+        assert.equal(despCtx.status, 200);
+        const b1Ctx = ((despCtx.json.batches as Array<{ batch_id: string; ready_to_despatch: number }>) || []).find((b) => b.batch_id === b1Id);
+        assert.equal(b1Ctx?.ready_to_despatch, 80);
+        const overShortDesp = await call(admin, 'POST', '/api/orders/H6-ORD-1/despatches', {
+          despatch_date: new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10),
+          lines: [{ batch_id: b1Id, qty: 81 }],
+        });
+        assert.equal(overShortDesp.status, 422);
+
+        // Dashboard HTTP RBAC: Sales gets avg_capital_blocked_paise === null; Finance gets a number
+        const dashSales = await call(sales, 'GET', '/api/dashboard?period=30d');
+        assert.equal(dashSales.status, 200);
+        assert.equal((dashSales.json.tiles as { avg_capital_blocked_paise?: unknown })?.avg_capital_blocked_paise, null);
+        const dashFin = await call(finance, 'GET', '/api/dashboard?period=30d');
+        assert.equal(dashFin.status, 200);
+        assert.equal(typeof (dashFin.json.tiles as { avg_capital_blocked_paise?: unknown })?.avg_capital_blocked_paise, 'number');
 
         // Due for despatch helper & daily capital snapshot runner
         const dueList = await getDueForDespatchList(7);

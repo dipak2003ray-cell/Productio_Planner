@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Download, Image as ImageIcon, FileText } from 'lucide-react';
-import { apiFetch, downloadWithAuth, exportRowsToCsv } from '../lib/api';
+import { apiFetch, downloadWithAuth } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { formatInrPaise } from '../shared/metrics';
 
@@ -45,6 +45,9 @@ interface LeadTimeData {
       customer: { id: string; name: string };
       division: { id: string; name: string };
       confirmed: string;
+      released: string | null;
+      first_start: string | null;
+      last_op_end: string | null;
       last_despatch: string;
       s1: number | null;
       s2: number | null;
@@ -92,9 +95,9 @@ interface CapitalData {
     daily: Array<{ date: string; blocked_paise: number; net_paise: number; idle_rm_paise: number }>;
   };
   idle_issued_material_paise: number;
-  by_division: Array<{ name: string; avg_blocked_paise: number; peak_paise: number; capital_days: number; share_pct: number }>;
-  by_customer: Array<{ name: string; avg_blocked_paise: number; peak_paise: number; capital_days: number; share_pct: number }>;
-  by_family: Array<{ name: string; avg_blocked_paise: number; peak_paise: number; capital_days: number; share_pct: number }>;
+  by_division: Array<{ name: string; avg_blocked_paise: number; peak_paise: number; capital_days: number; cost_of_capital_paise: number; share_pct: number }>;
+  by_customer: Array<{ name: string; avg_blocked_paise: number; peak_paise: number; capital_days: number; cost_of_capital_paise: number; share_pct: number }>;
+  by_family: Array<{ name: string; avg_blocked_paise: number; peak_paise: number; capital_days: number; cost_of_capital_paise: number; share_pct: number }>;
   by_order: Array<{
     order_no: string;
     customer_name: string;
@@ -251,11 +254,16 @@ export function MetricsPage() {
   const tab: MetricsTab =
     requestedTab && allTabs.some((t) => t.key === requestedTab) ? requestedTab : 'lead-time';
 
+  const [period, setPeriod] = useState(() => searchParams.get('period') || '30d');
   const setTab = (next: MetricsTab) => {
-    setSearchParams({ tab: next }, { replace: true });
+    setSearchParams({ tab: next, period }, { replace: true });
   };
-
-  const [period, setPeriod] = useState('30d');
+  useEffect(() => {
+    const qp = searchParams.get('period');
+    if (qp && qp !== period) {
+      setPeriod(qp);
+    }
+  }, [searchParams]);
   const [customFrom, setCustomFrom] = useState('');
   const [customTo, setCustomTo] = useState('');
   const [division, setDivision] = useState('');
@@ -357,6 +365,17 @@ export function MetricsPage() {
       showToast('PDF exported.');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Export PDF failed.', 'error');
+    }
+  };
+
+  const handleExportCsv = async (subtab?: string, filename?: string) => {
+    try {
+      const qs = new URLSearchParams(queryString);
+      if (subtab) qs.set('subtab', subtab);
+      await downloadWithAuth(`/api/metrics/${tab}/export.csv?${qs.toString()}`, filename || `metrics-${tab}.csv`);
+      showToast('CSV exported.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Export CSV failed.', 'error');
     }
   };
 
@@ -629,21 +648,7 @@ export function MetricsPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      if (leadSubTab === 'orders') {
-                        exportRowsToCsv(
-                          'lead-time-orders.csv',
-                          ['Order', 'Customer', 'Division', 'Confirmed', 'Last Despatch', 'S1', 'S2', 'S3', 'S4', 'OTD Days', 'Target Days', 'Delay Days'],
-                          leadTime.orders.items.map((o) => [o.order_no, o.customer.name, o.division.name, o.confirmed, o.last_despatch, o.s1, o.s2, o.s3, o.s4, o.otd_days, o.target_days, o.delay_days]),
-                        );
-                      } else {
-                        exportRowsToCsv(
-                          'lead-time-batches.csv',
-                          ['Batch', 'Order', 'Due Date', 'Despatched', 'OTD Days'],
-                          leadTime.batches.items.map((b) => [b.batch_code, b.order_no, b.due_date, b.despatched, b.otd_days]),
-                        );
-                      }
-                    }}
+                    onClick={() => handleExportCsv(leadSubTab, `lead-time-${leadSubTab}.csv`)}
                     className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> Export CSV
@@ -656,7 +661,11 @@ export function MetricsPage() {
                         <tr className="border-b border-[var(--ln)] text-left text-[var(--mu)]">
                           <th className="px-2.5 py-2">Order</th>
                           <th className="px-2.5 py-2">Customer</th>
+                          <th className="px-2.5 py-2">Division</th>
                           <th className="px-2.5 py-2">Confirmed</th>
+                          <th className="px-2.5 py-2">Released</th>
+                          <th className="px-2.5 py-2">First start</th>
+                          <th className="px-2.5 py-2">Last op end</th>
                           <th className="px-2.5 py-2">Despatched</th>
                           <th className="px-2.5 py-2 text-right">S1</th>
                           <th className="px-2.5 py-2 text-right">S2</th>
@@ -669,12 +678,16 @@ export function MetricsPage() {
                       </thead>
                       <tbody>
                         {leadTime.orders.items.length === 0 ? (
-                          <tr><td colSpan={11} className="p-6 text-center text-[var(--mu)]">No orders in range.</td></tr>
+                          <tr><td colSpan={15} className="p-6 text-center text-[var(--mu)]">No orders in range.</td></tr>
                         ) : leadTime.orders.items.map((o) => (
                           <tr key={o.order_no} className="border-b border-[var(--ln)]/60">
                             <td className="px-2.5 py-1.5 font-num font-semibold"><Link to={`/orders/${encodeURIComponent(o.order_no)}`} className="text-[var(--ac)] hover:underline">{o.order_no}</Link></td>
                             <td className="px-2.5 py-1.5">{o.customer.name}</td>
+                            <td className="px-2.5 py-1.5">{o.division.name}</td>
                             <td className="px-2.5 py-1.5 tabular-nums">{o.confirmed}</td>
+                            <td className="px-2.5 py-1.5 tabular-nums">{o.released ?? '—'}</td>
+                            <td className="px-2.5 py-1.5 tabular-nums">{o.first_start ?? '—'}</td>
+                            <td className="px-2.5 py-1.5 tabular-nums">{o.last_op_end ?? '—'}</td>
                             <td className="px-2.5 py-1.5 tabular-nums">{o.last_despatch}</td>
                             <td className="px-2.5 py-1.5 text-right tabular-nums">{o.s1 ?? '—'}</td>
                             <td className="px-2.5 py-1.5 text-right tabular-nums">{o.s2 ?? '—'}</td>
@@ -822,22 +835,7 @@ export function MetricsPage() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      if (capSubTab === 'order') {
-                        exportRowsToCsv(
-                          'capital-by-order.csv',
-                          ['Order', 'Customer', 'First Issue', 'End Date', 'Days Blocked', 'Avg Blocked (INR)', 'Peak (INR)', 'Cost of Capital (INR)', 'Idle RM (INR)'],
-                          capital.by_order.map((o) => [o.order_no, o.customer_name, o.first_issue_date, o.end_date, o.days_blocked, (o.avg_blocked_paise / 100).toFixed(2), (o.peak_paise / 100).toFixed(2), (o.cost_of_capital_paise / 100).toFixed(2), (o.idle_rm_paise / 100).toFixed(2)]),
-                        );
-                      } else {
-                        const rows = capSubTab === 'customer' ? capital.by_customer : capSubTab === 'division' ? capital.by_division : capital.by_family;
-                        exportRowsToCsv(
-                          `capital-by-${capSubTab}.csv`,
-                          ['Name', 'Avg Blocked (INR)', 'Peak (INR)', 'Share %'],
-                          rows.map((r) => [r.name, (r.avg_blocked_paise / 100).toFixed(2), (r.peak_paise / 100).toFixed(2), r.share_pct]),
-                        );
-                      }
-                    }}
+                    onClick={() => handleExportCsv(capSubTab, `capital-by-${capSubTab}.csv`)}
                     className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> Export CSV
@@ -886,6 +884,8 @@ export function MetricsPage() {
                           <th className="px-2.5 py-2">Name</th>
                           <th className="px-2.5 py-2 text-right">Avg blocked</th>
                           <th className="px-2.5 py-2 text-right">Peak blocked</th>
+                          <th className="px-2.5 py-2 text-right">Capital-days</th>
+                          <th className="px-2.5 py-2 text-right">Cost of capital</th>
                           <th className="px-2.5 py-2 text-right">Share %</th>
                         </tr>
                       </thead>
@@ -895,6 +895,8 @@ export function MetricsPage() {
                             <td className="px-2.5 py-1.5 font-medium">{r.name}</td>
                             <td className="px-2.5 py-1.5 text-right tabular-nums font-semibold">{formatInrPaise(r.avg_blocked_paise)}</td>
                             <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(r.peak_paise)}</td>
+                            <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(r.capital_days)}</td>
+                            <td className="px-2.5 py-1.5 text-right tabular-nums">{formatInrPaise(r.cost_of_capital_paise)}</td>
                             <td className="px-2.5 py-1.5 text-right tabular-nums">{r.share_pct}%</td>
                           </tr>
                         ))}
@@ -902,6 +904,38 @@ export function MetricsPage() {
                     </table>
                   )}
                 </div>
+              </div>
+
+              {/* Capital Ageing (Section 13.6) */}
+              <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+                <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] flex items-center justify-between">
+                  <span className="font-semibold">Blocked Capital by Open Order Age</span>
+                  <button
+                    type="button"
+                    onClick={() => handleExportCsv('ageing', 'capital-ageing.csv')}
+                    className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" /> Export CSV
+                  </button>
+                </div>
+                <table className="w-full border-collapse">
+                  <thead>
+                    <tr className="border-b border-[var(--ln)] text-left text-[var(--mu)]">
+                      <th className="px-2.5 py-2">Age bucket (days since confirmation)</th>
+                      <th className="px-2.5 py-2 text-right">Open orders</th>
+                      <th className="px-2.5 py-2 text-right">Blocked capital</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {capital.ageing.map((a) => (
+                      <tr key={a.bucket} className="border-b border-[var(--ln)]/60">
+                        <td className="px-2.5 py-1.5 font-medium">{a.bucket} days</td>
+                        <td className="px-2.5 py-1.5 text-right tabular-nums">{a.orders}</td>
+                        <td className="px-2.5 py-1.5 text-right tabular-nums font-semibold">{formatInrPaise(a.blocked_paise)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           )}
@@ -976,13 +1010,7 @@ export function MetricsPage() {
                   <span className="font-semibold">Late Batches ({delivery.late.length})</span>
                   <button
                     type="button"
-                    onClick={() =>
-                      exportRowsToCsv(
-                        'late-batches.csv',
-                        ['Order', 'Batch', 'Item', 'Due', 'Despatched', 'Delay Days', 'Reason'],
-                        delivery.late.map((l) => [l.order_no, l.batch_code, l.item.name, l.due, l.despatched || 'Not yet', l.delay_days, l.reason]),
-                      )
-                    }
+                    onClick={() => handleExportCsv(undefined, 'late-batches.csv')}
                     className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> Export CSV
@@ -1082,13 +1110,7 @@ export function MetricsPage() {
                   <span className="font-semibold">Machines ({machines.rows.length})</span>
                   <button
                     type="button"
-                    onClick={() =>
-                      exportRowsToCsv(
-                        'machines-oee.csv',
-                        ['Code', 'Machine', 'Utilisation %', 'Availability %', 'Performance %', 'Quality %', 'Measured OEE %', 'Planning OEE %', 'Downtime (h)', 'Late Ops'],
-                        machines.rows.map((r) => [r.machine.code, r.machine.name, r.utilisation_pct, r.availability_pct, r.performance_pct, r.quality_pct, r.oee_pct, r.planning_oee_pct, r.downtime_h, r.late_operations]),
-                      )
-                    }
+                    onClick={() => handleExportCsv(undefined, 'machines-oee.csv')}
                     className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> Export CSV
@@ -1139,13 +1161,7 @@ export function MetricsPage() {
                 <span className="font-semibold">Operator Activity ({people.rows.length})</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    exportRowsToCsv(
-                      'people-metrics.csv',
-                      ['Code', 'Name', 'Booked Hours', 'Utilisation %', 'Operations Done', 'Qty Done'],
-                      people.rows.map((r) => [r.employee.code, r.employee.name, r.booked_h, r.utilisation_pct, r.operations_done, r.qty_done]),
-                    )
-                  }
+                  onClick={() => handleExportCsv(undefined, 'people-metrics.csv')}
                   className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" /> Export CSV
@@ -1187,13 +1203,7 @@ export function MetricsPage() {
                 <span className="font-semibold">Materials Performance ({materials.rows.length})</span>
                 <button
                   type="button"
-                  onClick={() =>
-                    exportRowsToCsv(
-                      'materials-metrics.csv',
-                      ['Item Code', 'Item Name', 'Unit', 'Shortage Days', 'Orders Delayed', 'Days of Cover', 'Idle Issued Value (INR)'],
-                      materials.rows.map((r) => [r.item.code, r.item.name, r.item.uom, r.shortage_days, r.orders_delayed, r.avg_days_of_cover, (r.idle_issued_paise / 100).toFixed(2)]),
-                    )
-                  }
+                  onClick={() => handleExportCsv(undefined, 'materials-metrics.csv')}
                   className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" /> Export CSV
@@ -1275,13 +1285,7 @@ export function MetricsPage() {
                   <span className="font-semibold">Throughput by Despatched Batch ({constraint.by_batch.length})</span>
                   <button
                     type="button"
-                    onClick={() =>
-                      exportRowsToCsv(
-                        'constraint-throughput.csv',
-                        ['Batch', 'Throughput (INR)', 'Constraint Min', 'T per Constraint Hour (INR)'],
-                        constraint.by_batch.map((b) => [b.batch_code, (b.throughput_paise / 100).toFixed(2), b.constraint_minutes, b.per_constraint_hour_paise !== null ? (b.per_constraint_hour_paise / 100).toFixed(2) : '']),
-                      )
-                    }
+                    onClick={() => handleExportCsv(undefined, 'constraint-throughput.csv')}
                     className="px-2 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] inline-flex items-center gap-1 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" /> Export CSV

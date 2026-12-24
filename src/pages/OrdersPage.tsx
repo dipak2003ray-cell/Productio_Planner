@@ -451,6 +451,7 @@ export function OrdersPage() {
           <span className="text-[10px] text-[var(--mu)]">Health</span>
           <select value={healthFilter} onChange={(e) => setHealthFilter(e.target.value)} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]">
             <option value="">All</option>
+            <option value="Late,At risk">Late &amp; at risk</option>
             <option value="Late">Late</option>
             <option value="At risk">At risk</option>
             <option value="On track">On track</option>

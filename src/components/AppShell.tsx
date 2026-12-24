@@ -50,6 +50,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         if (live) setScenarioName(live.name);
       })
       .catch(() => {});
+    const onOpenAlerts = () => setShowAlerts(true);
+    window.addEventListener('pp:open-alerts', onOpenAlerts);
+    return () => window.removeEventListener('pp:open-alerts', onOpenAlerts);
   }, []);
 
   useEffect(() => {

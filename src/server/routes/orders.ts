@@ -680,7 +680,10 @@ ordersRouter.get('/orders', requireCapability('order_view', 'view'), async (req,
       .filter((item) => {
         if (dueFrom && (!item.first_due_date || item.first_due_date < dueFrom)) return false;
         if (dueTo && (!item.first_due_date || item.first_due_date > dueTo)) return false;
-        if (healthFilter && item.health !== healthFilter) return false;
+        if (healthFilter) {
+          const allowedHealth = healthFilter.split(',').map((h) => h.trim()).filter(Boolean);
+          if (allowedHealth.length > 0 && !allowedHealth.includes(item.health)) return false;
+        }
         if (!pending) return true;
         if (pending === 'bom') return item.any_bom_pending;
         if (pending === 'route') return item.any_route_pending;

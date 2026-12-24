@@ -74,10 +74,10 @@ export function DashboardPage() {
     }
   };
 
-  const loadStripColor = (pct: number) => {
-    if (pct > 90) return 'border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)]';
-    if (pct >= 70) return 'border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)]';
-    return 'border-[var(--ln)] bg-[var(--sf-2)] text-[var(--ok)]';
+  const loadBarFill = (pct: number) => {
+    if (pct > 90) return 'bg-[var(--bad)]';
+    if (pct >= 70) return 'bg-[var(--warn)]';
+    return 'bg-[var(--ok)]';
   };
 
   return (
@@ -173,7 +173,7 @@ export function DashboardPage() {
               <div className="text-xl font-bold tabular-nums mt-1">{data.tiles.machine_load_7d_pct}%</div>
             </Link>
 
-            <Link to="/metrics?tab=lead-time" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+            <Link to={`/metrics?tab=lead-time&period=${encodeURIComponent(period)}`} className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
               <div className="text-[var(--mu)]">Avg order-to-despatch</div>
               <div className="text-xl font-bold tabular-nums mt-1">
                 {data.tiles.avg_otd_days !== null ? `${data.tiles.avg_otd_days} d` : '—'}
@@ -181,7 +181,7 @@ export function DashboardPage() {
             </Link>
 
             {canCapital && data.tiles.avg_capital_blocked_paise !== null && (
-              <Link to="/metrics?tab=capital" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+              <Link to={`/metrics?tab=capital&period=${encodeURIComponent(period)}`} className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
                 <div className="text-[var(--mu)]">Avg capital blocked</div>
                 <div className="text-xl font-bold tabular-nums mt-1">
                   {formatInrPaise(data.tiles.avg_capital_blocked_paise, { lakhsAbove1L: true })}
@@ -189,7 +189,7 @@ export function DashboardPage() {
               </Link>
             )}
 
-            <Link to="/metrics?tab=delivery" className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
+            <Link to={`/metrics?tab=delivery&period=${encodeURIComponent(period)}`} className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 hover:border-[var(--ac)] transition-colors">
               <div className="text-[var(--mu)]">On-time delivery</div>
               <div className="text-xl font-bold tabular-nums mt-1">
                 {data.tiles.on_time_pct !== null ? `${data.tiles.on_time_pct}%` : '—'}
@@ -197,7 +197,7 @@ export function DashboardPage() {
             </Link>
           </div>
 
-          {/* Machine Load Strip (Section 13.1) */}
+          {/* Machine Load Strip (Section 13.1: horizontal bar per machine for next 7 days) */}
           <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3">
             <div className="flex items-center justify-between mb-2">
               <span className="font-semibold">Machine Load (Next 7 days)</span>
@@ -206,15 +206,23 @@ export function DashboardPage() {
             {data.machine_load.length === 0 ? (
               <div className="text-[var(--mu)]">No active machines configured.</div>
             ) : (
-              <div className="flex flex-wrap gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2">
                 {data.machine_load.map((m) => (
                   <Link
                     key={m.machine_id}
                     to={`/machines/${encodeURIComponent(m.code)}`}
-                    className={`px-2.5 py-1.5 rounded border text-xs flex items-center gap-2 hover:opacity-90 ${loadStripColor(m.load_pct)}`}
+                    className="px-2.5 py-2 rounded border border-[var(--ln)] bg-[var(--sf-2)] hover:border-[var(--ac)] flex flex-col gap-1 transition-colors"
                   >
-                    <span className="font-num font-bold">{m.code}</span>
-                    <span className="tabular-nums font-semibold">{m.load_pct}%</span>
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-num font-bold truncate">{m.code}</span>
+                      <span className="tabular-nums font-semibold">{m.load_pct}%</span>
+                    </div>
+                    <div className="h-2 w-full rounded bg-[var(--muted-bg)] overflow-hidden">
+                      <div
+                        className={`h-full rounded ${loadBarFill(m.load_pct)}`}
+                        style={{ width: `${Math.min(100, Math.max(0, m.load_pct))}%` }}
+                      />
+                    </div>
                   </Link>
                 ))}
               </div>
@@ -227,7 +235,7 @@ export function DashboardPage() {
             <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
               <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] flex items-center justify-between">
                 <span className="font-semibold">Late &amp; at-risk orders</span>
-                <Link to="/orders/list?health=Late" className="text-[var(--ac)] hover:underline">See all</Link>
+                <Link to="/orders/list?health=Late%2CAt+risk" className="text-[var(--ac)] hover:underline">See all</Link>
               </div>
               <table className="w-full border-collapse">
                 <thead>
@@ -236,12 +244,13 @@ export function DashboardPage() {
                     <th className="px-2.5 py-1.5">Customer</th>
                     <th className="px-2.5 py-1.5">Due</th>
                     <th className="px-2.5 py-1.5">Predicted finish</th>
+                    <th className="px-2.5 py-1.5">Reason</th>
                     <th className="px-2.5 py-1.5">Status</th>
                   </tr>
                 </thead>
                 <tbody>
                   {data.late_list.length === 0 ? (
-                    <tr><td colSpan={5} className="p-4 text-center text-[var(--mu)]">No late or at-risk orders.</td></tr>
+                    <tr><td colSpan={6} className="p-4 text-center text-[var(--mu)]">No late or at-risk orders.</td></tr>
                   ) : data.late_list.map((o) => (
                     <tr key={o.order_no} className="border-b border-[var(--ln)]/60">
                       <td className="px-2.5 py-1.5 font-num font-semibold">
@@ -250,6 +259,7 @@ export function DashboardPage() {
                       <td className="px-2.5 py-1.5">{o.customer_name}</td>
                       <td className="px-2.5 py-1.5 tabular-nums">{o.due_date}</td>
                       <td className="px-2.5 py-1.5 tabular-nums">{o.predicted_finish || 'Unscheduled'}</td>
+                      <td className="px-2.5 py-1.5 text-[var(--mu)]">{o.reason}</td>
                       <td className={`px-2.5 py-1.5 font-semibold ${o.health === 'Late' ? 'text-[var(--bad)]' : 'text-[var(--warn)]'}`}>
                         {o.health}
                       </td>
@@ -369,7 +379,13 @@ export function DashboardPage() {
               <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
                 <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] flex items-center justify-between">
                   <span className="font-semibold">Latest alerts ({data.alerts.length})</span>
-                  <Link to="/constraint" className="text-[var(--ac)] hover:underline">Control centre</Link>
+                  <button
+                    type="button"
+                    onClick={() => window.dispatchEvent(new CustomEvent('pp:open-alerts'))}
+                    className="text-[var(--ac)] hover:underline cursor-pointer"
+                  >
+                    Open alerts
+                  </button>
                 </div>
                 {data.alerts.length === 0 ? (
                   <div className="p-4 text-center text-[var(--mu)]">No unresolved alerts.</div>

@@ -274,7 +274,7 @@ export function FloorPage() {
     : 0;
 
   return (
-    <div className="font-floor max-w-2xl mx-auto flex flex-col gap-3 pb-10">
+    <div className="font-floor max-w-2xl w-full mx-auto flex flex-col gap-3 pb-10 overflow-x-hidden">
       {/* Header bar optimised for 360px phones */}
       <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-3 flex flex-col gap-2.5">
         <div className="flex items-center justify-between gap-2">
@@ -363,7 +363,7 @@ export function FloorPage() {
         </div>
       ) : loading && !data ? (
         <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-6 text-center text-sm text-[var(--mu)]">
-          ...
+          {t.loading}
         </div>
       ) : !data || data.items.length === 0 ? (
         <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md p-6 text-center text-sm text-[var(--mu)]">
@@ -421,7 +421,7 @@ export function FloorPage() {
                     </div>
                   </div>
                   <span className="px-2 py-1 text-xs font-semibold rounded bg-[var(--muted-bg)] shrink-0">
-                    {card.status}
+                    {t.statuses[card.status] || card.status}
                   </span>
                 </div>
 
@@ -575,12 +575,24 @@ export function FloorPage() {
                           <button
                             type="button"
                             onClick={() => {
+                              setQtyCard(card);
+                              setQtyDoneVal(String(card.qty_done || 0));
+                              setQtyScrapVal(String(card.qty_scrap || 0));
+                              setQtyNote('');
+                            }}
+                            className="min-h-[48px] px-3 rounded border border-[var(--ln)] bg-[var(--sf-2)] text-sm font-semibold inline-flex items-center justify-center cursor-pointer"
+                          >
+                            {t.updateQty}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
                               setProblemCard(card);
                               setProblemType('Machine breakdown');
                               setProblemStopped(true);
                               setProblemNote('');
                             }}
-                            className="sm:col-span-2 min-h-[48px] px-3 rounded border border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)] text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            className="min-h-[48px] px-3 rounded border border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)] text-sm font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                           >
                             <AlertTriangle className="w-4 h-4" />
                             {t.reportProblem}

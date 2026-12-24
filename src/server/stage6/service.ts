@@ -1009,6 +1009,7 @@ export async function getDueForDespatchList(withinDays?: number): Promise<DueFor
     already_despatched: string;
     completed_ops: number;
     total_ops: number;
+    end_step_good_qty: string | null;
     last_planned_end: Date | null;
     last_actual_end: Date | null;
   }>(
@@ -1023,6 +1024,23 @@ export async function getDueForDespatchList(withinDays?: number): Promise<DueFor
             ), 0)::text AS already_despatched,
             (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status = 'Completed') AS completed_ops,
             (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status <> 'Cancelled') AS total_ops,
+            (SELECT MIN(op.qty_done)
+               FROM operations op
+              WHERE op.batch_id = b.id
+                AND op.is_active = true
+                AND op.status <> 'Cancelled'
+                AND NOT EXISTS (
+                  SELECT 1 FROM operation_links lk
+                   WHERE lk.predecessor_operation_id = op.id AND lk.is_active = true
+                )
+                AND (
+                  EXISTS (SELECT 1 FROM operation_links lk2 WHERE lk2.batch_id = b.id AND lk2.is_active = true)
+                  OR op.routing_seq = (
+                    SELECT MAX(op2.routing_seq) FROM operations op2
+                     WHERE op2.batch_id = b.id AND op2.is_active = true AND op2.status <> 'Cancelled'
+                  )
+                )
+            )::text AS end_step_good_qty,
             (SELECT MAX(os.planned_end) FROM operation_schedules os
               JOIN operations op ON op.id = os.operation_id
               JOIN scenarios sc ON sc.id = os.scenario_id AND sc.is_live = true
@@ -1046,10 +1064,14 @@ export async function getDueForDespatchList(withinDays?: number): Promise<DueFor
   for (const row of r.rows) {
     const batchQty = Number(row.batch_qty || 0);
     const already = Number(row.already_despatched || 0);
-    const remaining = Math.max(0, round3(batchQty - already));
+    const allDone = row.total_ops > 0 && row.completed_ops === row.total_ops;
+    const producedCap =
+      allDone && row.end_step_good_qty !== null && Number(row.end_step_good_qty) > 0
+        ? Math.min(batchQty, Number(row.end_step_good_qty))
+        : batchQty;
+    const remaining = Math.max(0, round3(producedCap - already));
     if (remaining <= 1e-6) continue;
 
-    const allDone = row.total_ops > 0 && row.completed_ops === row.total_ops;
     const dueStr = asDateStr(row.due_date);
     const plannedDesp = row.last_planned_end ? toIstDateOnly(row.last_planned_end) : dueStr;
 
@@ -1120,6 +1142,7 @@ export async function getOrderDespatchContext(orderNo: string): Promise<{
     already_despatched: string;
     completed_ops: number;
     total_ops: number;
+    end_step_good_qty: string | null;
   }>(
     `SELECT ol.id AS order_line_id, ol.line_no, i.id AS item_id, i.code AS item_code, i.name AS item_name, ol.uom,
             b.id AS batch_id, b.batch_no, b.batch_code, b.due_date, b.qty AS batch_qty, b.status AS batch_status,
@@ -1129,7 +1152,24 @@ export async function getOrderDespatchContext(orderNo: string): Promise<{
               WHERE dl.batch_id = b.id AND dl.is_active = true AND d.is_active = true
             ), 0)::text AS already_despatched,
             (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status = 'Completed') AS completed_ops,
-            (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status <> 'Cancelled') AS total_ops
+            (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status <> 'Cancelled') AS total_ops,
+            (SELECT MIN(op.qty_done)
+               FROM operations op
+              WHERE op.batch_id = b.id
+                AND op.is_active = true
+                AND op.status <> 'Cancelled'
+                AND NOT EXISTS (
+                  SELECT 1 FROM operation_links lk
+                   WHERE lk.predecessor_operation_id = op.id AND lk.is_active = true
+                )
+                AND (
+                  EXISTS (SELECT 1 FROM operation_links lk2 WHERE lk2.batch_id = b.id AND lk2.is_active = true)
+                  OR op.routing_seq = (
+                    SELECT MAX(op2.routing_seq) FROM operations op2
+                     WHERE op2.batch_id = b.id AND op2.is_active = true AND op2.status <> 'Cancelled'
+                  )
+                )
+            )::text AS end_step_good_qty
        FROM batches b
        JOIN jobs j ON j.id = b.job_id AND j.is_active = true
        JOIN order_lines ol ON ol.id = j.order_line_id AND ol.is_active = true
@@ -1142,8 +1182,12 @@ export async function getOrderDespatchContext(orderNo: string): Promise<{
   const batches: DueForDespatchBatchRow[] = bRes.rows.map((row) => {
     const batchQty = Number(row.batch_qty || 0);
     const already = Number(row.already_despatched || 0);
-    const remaining = Math.max(0, round3(batchQty - already));
     const allDone = row.total_ops > 0 && row.completed_ops === row.total_ops;
+    const producedCap =
+      allDone && row.end_step_good_qty !== null && Number(row.end_step_good_qty) > 0
+        ? Math.min(batchQty, Number(row.end_step_good_qty))
+        : batchQty;
+    const remaining = Math.max(0, round3(producedCap - already));
     const ready = allDone || row.batch_status === 'Completed' || row.batch_status === 'Partly despatched' ? remaining : 0;
     const dueStr = asDateStr(row.due_date);
     return {
@@ -1341,6 +1385,9 @@ export async function createDespatchTx(
       item_name: string;
       uom: string;
       already_despatched: string;
+      completed_ops: number;
+      total_ops: number;
+      end_step_good_qty: string | null;
     }>(
       `SELECT b.id AS batch_id, b.batch_code, ol.id AS order_line_id, b.qty,
               i.code AS item_code, i.name AS item_name, ol.uom,
@@ -1348,7 +1395,26 @@ export async function createDespatchTx(
                 SELECT SUM(dl.qty) FROM despatch_lines dl
                 JOIN despatches d ON d.id = dl.despatch_id
                 WHERE dl.batch_id = b.id AND dl.is_active = true AND d.is_active = true
-              ), 0)::text AS already_despatched
+              ), 0)::text AS already_despatched,
+              (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status = 'Completed') AS completed_ops,
+              (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status <> 'Cancelled') AS total_ops,
+              (SELECT MIN(op.qty_done)
+                 FROM operations op
+                WHERE op.batch_id = b.id
+                  AND op.is_active = true
+                  AND op.status <> 'Cancelled'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM operation_links lk
+                     WHERE lk.predecessor_operation_id = op.id AND lk.is_active = true
+                  )
+                  AND (
+                    EXISTS (SELECT 1 FROM operation_links lk2 WHERE lk2.batch_id = b.id AND lk2.is_active = true)
+                    OR op.routing_seq = (
+                      SELECT MAX(op2.routing_seq) FROM operations op2
+                       WHERE op2.batch_id = b.id AND op2.is_active = true AND op2.status <> 'Cancelled'
+                    )
+                  )
+              )::text AS end_step_good_qty
          FROM batches b
          JOIN jobs j ON j.id = b.job_id AND j.is_active = true
          JOIN order_lines ol ON ol.id = j.order_line_id AND ol.is_active = true
@@ -1359,7 +1425,13 @@ export async function createDespatchTx(
     );
     const b = bRes.rows[0];
     if (!b) throw new HttpError(404, 'not_found', 'Batch not found on this order.');
-    const ready = Math.max(0, round3(Number(b.qty || 0) - Number(b.already_despatched || 0)));
+    const batchQty = Number(b.qty || 0);
+    const allDone = b.total_ops > 0 && b.completed_ops === b.total_ops;
+    const producedCap =
+      allDone && b.end_step_good_qty !== null && Number(b.end_step_good_qty) > 0
+        ? Math.min(batchQty, Number(b.end_step_good_qty))
+        : batchQty;
+    const ready = Math.max(0, round3(producedCap - Number(b.already_despatched || 0)));
     if (Number(reqLine.qty) > ready + 1e-6) {
       throw new HttpError(422, 'despatch_over', `This despatch cannot be more than ${ready}.`);
     }
@@ -1495,13 +1567,40 @@ export async function updateDespatchTx(
     }
     await client.query(`UPDATE despatch_lines SET is_active = false, updated_at = now(), updated_by = $2 WHERE despatch_id = $1`, [d.id, userId]);
     for (const rl of positive) {
-      const bRes = await client.query<{ batch_id: string; order_line_id: string; qty: string; already_other: string }>(
+      const bRes = await client.query<{
+        batch_id: string;
+        order_line_id: string;
+        qty: string;
+        already_other: string;
+        completed_ops: number;
+        total_ops: number;
+        end_step_good_qty: string | null;
+      }>(
         `SELECT b.id AS batch_id, ol.id AS order_line_id, b.qty,
                 COALESCE((
                   SELECT SUM(dl.qty) FROM despatch_lines dl
                   JOIN despatches dp ON dp.id = dl.despatch_id
                   WHERE dl.batch_id = b.id AND dl.is_active = true AND dp.is_active = true AND dp.id <> $2
-                ), 0)::text AS already_other
+                ), 0)::text AS already_other,
+                (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status = 'Completed') AS completed_ops,
+                (SELECT COUNT(*)::int FROM operations op WHERE op.batch_id = b.id AND op.is_active = true AND op.status <> 'Cancelled') AS total_ops,
+                (SELECT MIN(op.qty_done)
+                   FROM operations op
+                  WHERE op.batch_id = b.id
+                    AND op.is_active = true
+                    AND op.status <> 'Cancelled'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM operation_links lk
+                       WHERE lk.predecessor_operation_id = op.id AND lk.is_active = true
+                    )
+                    AND (
+                      EXISTS (SELECT 1 FROM operation_links lk2 WHERE lk2.batch_id = b.id AND lk2.is_active = true)
+                      OR op.routing_seq = (
+                        SELECT MAX(op2.routing_seq) FROM operations op2
+                         WHERE op2.batch_id = b.id AND op2.is_active = true AND op2.status <> 'Cancelled'
+                      )
+                    )
+                )::text AS end_step_good_qty
            FROM batches b
            JOIN jobs j ON j.id = b.job_id
            JOIN order_lines ol ON ol.id = j.order_line_id
@@ -1511,7 +1610,13 @@ export async function updateDespatchTx(
       );
       const b = bRes.rows[0];
       if (!b) throw new HttpError(404, 'not_found', 'Batch not found on this order.');
-      const ready = Math.max(0, round3(Number(b.qty || 0) - Number(b.already_other || 0)));
+      const batchQty = Number(b.qty || 0);
+      const allDone = b.total_ops > 0 && b.completed_ops === b.total_ops;
+      const producedCap =
+        allDone && b.end_step_good_qty !== null && Number(b.end_step_good_qty) > 0
+          ? Math.min(batchQty, Number(b.end_step_good_qty))
+          : batchQty;
+      const ready = Math.max(0, round3(producedCap - Number(b.already_other || 0)));
       if (Number(rl.qty) > ready + 1e-6) {
         throw new HttpError(422, 'despatch_over', `This despatch cannot be more than ${ready}.`);
       }
