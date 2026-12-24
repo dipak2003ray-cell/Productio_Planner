@@ -7,6 +7,7 @@ import {
   clearSessionCookies,
   generateCsrfToken,
   getCsrfCookie,
+  getSessionCookie,
   refreshCsrfCookie,
   setSessionCookies,
 } from './cookies.js';
@@ -92,13 +93,14 @@ export async function ensureEnvAdminUser(): Promise<void> {
   });
 }
 
-authRouter.get('/setup-status', async (_req, res) => {
+authRouter.get('/setup-status', async (req, res) => {
   if (!isDatabaseConfigured()) {
     res.json({
       databaseConfigured: false,
       databaseConnected: false,
       hasActiveUsers: false,
       envAdminConfigured: false,
+      authenticated: false,
     });
     return;
   }
@@ -108,11 +110,29 @@ authRouter.get('/setup-status', async (_req, res) => {
       `SELECT COUNT(*)::text AS cnt FROM users WHERE is_active = true`,
     );
     const hasActiveUsers = Number(countRes.rows[0]?.cnt || '0') > 0;
+    let authenticated = false;
+    const rawSession = getSessionCookie(req);
+    if (rawSession) {
+      const sessRes = await query<{ ok: number }>(
+        `SELECT 1 AS ok
+           FROM sessions s
+           JOIN users u ON u.id = s.user_id
+          WHERE s.token_hash = $1
+            AND s.revoked_at IS NULL
+            AND s.expires_at > now()
+            AND u.is_active = true
+            AND u.status = 'Active'
+          LIMIT 1`,
+        [hashToken(rawSession)],
+      );
+      authenticated = (sessRes.rowCount ?? 0) > 0;
+    }
     res.json({
       databaseConfigured: true,
       databaseConnected: true,
       hasActiveUsers,
       envAdminConfigured: state.valid,
+      authenticated,
       envAdminError: !hasActiveUsers && state.error ? state.error : undefined,
     });
   } catch {
@@ -121,6 +141,7 @@ authRouter.get('/setup-status', async (_req, res) => {
       databaseConnected: false,
       hasActiveUsers: false,
       envAdminConfigured: state.valid,
+      authenticated: false,
       error: 'Could not connect to PostgreSQL using DATABASE_URL.',
     });
   }
@@ -353,3 +374,126 @@ authRouter.post('/change-password', requireAuth, requireCsrf, async (req, res, n
     next(err);
   }
 });
+
+// ============================================================
+// Public invitation / password reset completion (3-day invite link, Section 14.4)
+// ============================================================
+authRouter.get('/invite-status', async (req, res, next) => {
+  try {
+    const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!rawToken || rawToken.length < 16 || rawToken.length > 256) {
+      res.json({ valid: false });
+      return;
+    }
+    const tokenHash = hashToken(rawToken);
+    const r = await query<{
+      name: string;
+      email: string;
+      is_invite: boolean;
+    }>(
+      `SELECT name, email, (invite_token_hash = $1 AND invite_expires_at > now()) AS is_invite
+         FROM users
+        WHERE is_active = true AND status = 'Active'
+          AND (
+            (invite_token_hash = $1 AND invite_expires_at > now())
+            OR (reset_token_hash = $1 AND reset_expires_at > now())
+          )
+        LIMIT 1`,
+      [tokenHash],
+    );
+    const row = r.rows[0];
+    if (!row) {
+      res.json({ valid: false });
+      return;
+    }
+    res.json({
+      valid: true,
+      kind: row.is_invite ? 'invite' : 'reset',
+      name: row.name,
+      email: row.email,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const setPasswordSchema = z.object({
+  token: z.string().trim().min(16).max(256),
+  password: z.string().min(10).max(200),
+});
+
+authRouter.post('/set-password', requireSameOrigin, async (req, res, next) => {
+  try {
+    const parsed = setPasswordSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(422).json({
+        error: { code: 'validation_error', message: 'Provide a valid link token and a password of at least 10 characters.' },
+      });
+      return;
+    }
+    const tokenHash = hashToken(parsed.data.token);
+    const pwHash = await hashPassword(parsed.data.password);
+
+    const result = await withTransaction(async (client) => {
+      const r = await client.query<{
+        id: string;
+        email: string;
+        is_invite: boolean;
+      }>(
+        `SELECT id, email, (invite_token_hash = $1 AND invite_expires_at > now()) AS is_invite
+           FROM users
+          WHERE is_active = true AND status = 'Active'
+            AND (
+              (invite_token_hash = $1 AND invite_expires_at > now())
+              OR (reset_token_hash = $1 AND reset_expires_at > now())
+            )
+          FOR UPDATE
+          LIMIT 1`,
+        [tokenHash],
+      );
+      const user = r.rows[0];
+      if (!user) return null;
+
+      await client.query(
+        `UPDATE users
+            SET password_hash = $2,
+                invite_token_hash = NULL,
+                invite_expires_at = NULL,
+                reset_token_hash = NULL,
+                reset_expires_at = NULL,
+                failed_login_attempts = 0,
+                locked_until = NULL,
+                updated_at = now(),
+                updated_by = $1
+          WHERE id = $1`,
+        [user.id, pwHash],
+      );
+      if (!user.is_invite) {
+        await client.query(`UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, [user.id]);
+      }
+      await writeAuditLog(
+        {
+          userId: user.id,
+          entity: 'user',
+          entityId: user.id,
+          action: 'Update',
+          after: { password_set_via: user.is_invite ? 'invite' : 'reset' },
+        },
+        client,
+      );
+      return { email: user.email, kind: user.is_invite ? 'invite' : 'reset' };
+    });
+
+    if (!result) {
+      res.status(400).json({
+        error: { code: 'invalid_token', message: 'This link is invalid or has expired. Ask your Admin for a new one.' },
+      });
+      return;
+    }
+
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    next(err);
+  }
+});
+

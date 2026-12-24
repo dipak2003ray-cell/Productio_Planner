@@ -22,11 +22,26 @@ interface UserRow {
   is_active: boolean;
 }
 
+interface SmtpStatusInfo {
+  configured: boolean;
+  mode: 'gmail' | 'custom' | 'unconfigured';
+  missing: string[];
+  host: string | null;
+  port: number | null;
+  from: string | null;
+  has_auth: boolean;
+  starttls: boolean;
+  message: string;
+  in_app_only_summary: string;
+  in_app_only_alerts: string[];
+}
+
 export function UsersPage() {
   const { showToast } = useAuth();
   const [items, setItems] = useState<UserRow[]>([]);
   const [divisions, setDivisions] = useState<{ id: string; name: string }[]>([]);
   const [employees, setEmployees] = useState<{ id: string; name: string; code: string }[]>([]);
+  const [smtpStatus, setSmtpStatus] = useState<SmtpStatusInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [showInactive, setShowInactive] = useState(false);
   const [open, setOpen] = useState(false);
@@ -45,14 +60,16 @@ export function UsersPage() {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [uRes, dRes, eRes] = await Promise.all([
+      const [uRes, dRes, eRes, sRes] = await Promise.all([
         apiFetch<{ items: UserRow[] }>(`/api/users?show_inactive=${showInactive}`),
         apiFetch<{ items: { id: string; name: string }[] }>('/api/masters/divisions').catch(() => ({ items: [] })),
         apiFetch<{ items: { id: string; name: string; code: string }[] }>('/api/masters/employees').catch(() => ({ items: [] })),
+        apiFetch<SmtpStatusInfo>('/api/admin/smtp-status').catch(() => null),
       ]);
       setItems(uRes.items);
       setDivisions(dRes.items);
       setEmployees(eRes.items);
+      setSmtpStatus(sRes);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to load users.', 'error');
     } finally {
@@ -99,8 +116,9 @@ export function UsersPage() {
             password: form.password || undefined,
           }),
         });
+        showToast('User saved.');
       } else {
-        await apiFetch('/api/users', {
+        const res = await apiFetch<{ email_sent?: boolean; email_notice?: string }>('/api/users', {
           method: 'POST',
           body: JSON.stringify({
             ...form,
@@ -108,12 +126,25 @@ export function UsersPage() {
             password: form.password || undefined,
           }),
         });
+        showToast(res.email_notice || 'User saved.');
       }
       setOpen(false);
-      showToast('User saved.');
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save user.');
+    }
+  };
+
+  const sendUserMail = async (u: UserRow, action: 'resend-invite' | 'reset-password') => {
+    setError('');
+    try {
+      const res =
+        action === 'resend-invite'
+          ? await apiFetch<{ email_sent: boolean; email_notice: string }>(`/api/users/${u.id}/resend-invite`, { method: 'POST' })
+          : await apiFetch<{ email_sent: boolean; email_notice: string }>(`/api/users/${u.id}/reset-password`, { method: 'POST' });
+      showToast(res.email_notice, res.email_sent ? 'info' : 'error');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed.');
     }
   };
 
@@ -162,6 +193,11 @@ export function UsersPage() {
           </button>
         </div>
       </div>
+      {smtpStatus && !smtpStatus.configured && (
+        <div className="p-2.5 rounded border border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)] text-xs">
+          {smtpStatus.message} You can still create users by setting an initial password directly.
+        </div>
+      )}
       <DataTable
         rows={items}
         columns={columns}
@@ -255,11 +291,37 @@ export function UsersPage() {
             </select>
           </label>
           <label className="flex flex-col gap-1">
-            <span>{editing ? 'Reset password (optional, min 10 chars)' : 'Initial password (min 10 chars)'}</span>
+            <span>
+              {editing
+                ? 'Set new password (optional, min 10 chars)'
+                : smtpStatus?.configured
+                  ? 'Initial password (optional — leave blank to email a 3-day invite link, min 10 chars)'
+                  : 'Initial password (enter now so user can sign in while email is off, min 10 chars)'}
+            </span>
             <input type="password" minLength={form.password ? 10 : undefined} value={form.password} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} className="h-8 px-2 border border-[var(--ln)] rounded bg-[var(--sf)]" />
           </label>
+          {editing && editing.is_active && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => sendUserMail(editing, 'resend-invite')}
+                className="px-2.5 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] text-xs cursor-pointer"
+              >
+                Send invitation again
+              </button>
+              <button
+                type="button"
+                onClick={() => sendUserMail(editing, 'reset-password')}
+                className="px-2.5 py-1 border border-[var(--ln)] rounded bg-[var(--sf)] text-xs cursor-pointer"
+              >
+                Send reset link
+              </button>
+            </div>
+          )}
           <p className="text-[var(--mu)] m-0">
-            Invite email delivery is deferred pending approval; set an initial password here or after email setup.
+            {smtpStatus?.configured
+              ? 'Invitation and password reset links are sent by email and remain valid for 3 days.'
+              : 'Email is off, so 3-day invitation and reset links cannot be emailed. Set MAIL_ADDRESS and MAIL_APP_PASSWORD in Secrets, or enter a password above so the user can sign in immediately.'}
           </p>
           {error && <p className="text-[var(--bad)] m-0">{error}</p>}
         </div>
@@ -283,22 +345,41 @@ interface SettingRow {
   group: string;
 }
 
+interface ScheduledJobRunRow {
+  job_name: string;
+  last_run_at: string | null;
+  last_status: 'ok' | 'error' | 'skipped' | 'never';
+  last_summary: Record<string, unknown> | null;
+  last_error: string | null;
+  duration_ms: number | null;
+}
+
 export function SettingsPage() {
-  const { showToast } = useAuth();
+  const { user, showToast } = useAuth();
   const [items, setItems] = useState<SettingRow[]>([]);
   const [draft, setDraft] = useState<Record<string, unknown>>({});
+  const [smtpStatus, setSmtpStatus] = useState<SmtpStatusInfo | null>(null);
+  const [scheduledJobs, setScheduledJobs] = useState<ScheduledJobRunRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [recomputeFrom, setRecomputeFrom] = useState('');
   const [recomputeTo, setRecomputeTo] = useState('');
   const [recomputeBusy, setRecomputeBusy] = useState(false);
   const [recomputeMsg, setRecomputeMsg] = useState('');
+  const [testEmailBusy, setTestEmailBusy] = useState(false);
+  const [testEmailResult, setTestEmailResult] = useState<{ ok: boolean; message: string } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const r = await apiFetch<{ items: SettingRow[] }>('/api/settings');
+      const [r, smtp, jobs] = await Promise.all([
+        apiFetch<{ items: SettingRow[] }>('/api/settings'),
+        apiFetch<SmtpStatusInfo>('/api/admin/smtp-status').catch(() => null),
+        apiFetch<{ items: ScheduledJobRunRow[] }>('/api/admin/scheduled-jobs').catch(() => ({ items: [] })),
+      ]);
       setItems(r.items);
+      setSmtpStatus(smtp);
+      setScheduledJobs(jobs.items || []);
       const map: Record<string, unknown> = {};
       for (const s of r.items) {
         map[s.key] = s.type === 'json' ? JSON.stringify(s.value ?? {}) : s.value;
@@ -359,6 +440,24 @@ export function SettingsPage() {
       showToast(msg, 'error');
     } finally {
       setRecomputeBusy(false);
+    }
+  };
+
+  const handleSendTestEmail = async () => {
+    setTestEmailBusy(true);
+    setTestEmailResult(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; to: string; message: string }>('/api/admin/smtp-test', {
+        method: 'POST',
+      });
+      setTestEmailResult({ ok: true, message: res.message });
+      showToast(res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Test email failed.';
+      setTestEmailResult({ ok: false, message: msg });
+      showToast(msg, 'error');
+    } finally {
+      setTestEmailBusy(false);
     }
   };
 
@@ -448,6 +547,102 @@ export function SettingsPage() {
             {recomputeBusy ? 'Recomputing...' : 'Recompute history'}
           </button>
           {recomputeMsg && <span className="text-[var(--mu)]">{recomputeMsg}</span>}
+        </div>
+      </div>
+
+      {/* Email status */}
+      <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+        <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] text-xs font-semibold">
+          Email delivery
+        </div>
+        <div className="p-3 text-xs space-y-3">
+          {!smtpStatus ? (
+            <span className="text-[var(--mu)]">Status unavailable.</span>
+          ) : smtpStatus.configured ? (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-[var(--ok)] font-medium">{smtpStatus.message}</div>
+                <button
+                  type="button"
+                  disabled={testEmailBusy}
+                  onClick={handleSendTestEmail}
+                  className="h-8 px-3 rounded border border-[var(--ln)] bg-[var(--sf)] hover:bg-[var(--muted-bg)] font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {testEmailBusy ? 'Sending...' : 'Send test email'}
+                </button>
+              </div>
+              {user?.email && (
+                <div className="text-[var(--mu)]">
+                  Test emails are sent to your Admin address: <span className="font-num text-[var(--ink)]">{user.email}</span>.
+                </div>
+              )}
+              {testEmailResult && (
+                <div
+                  className={
+                    testEmailResult.ok
+                      ? 'p-2.5 rounded border border-[var(--ok)] bg-[var(--ok-bg)] text-[var(--ok)]'
+                      : 'p-2.5 rounded border border-[var(--bad)] bg-[var(--bad-bg)] text-[var(--bad)]'
+                  }
+                >
+                  {testEmailResult.message}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="p-2.5 rounded border border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)] space-y-2">
+              <div className="font-semibold">Email is off</div>
+              <p className="m-0">{smtpStatus.message}</p>
+              <p className="m-0">{smtpStatus.in_app_only_summary}</p>
+              {smtpStatus.in_app_only_alerts?.length > 0 && (
+                <ul className="pl-4 m-0 space-y-1">
+                  {smtpStatus.in_app_only_alerts.map((line) => (
+                    <li key={line}>{line}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Scheduled jobs run history (proposed addition to Section 14.5) */}
+      <div className="bg-[var(--sf)] border border-[var(--ln)] rounded-md overflow-hidden">
+        <div className="px-3 py-2 border-b border-[var(--ln)] bg-[var(--sf-2)] text-xs font-semibold">
+          Scheduled jobs
+        </div>
+        <div className="overflow-x-auto">
+          <table className="pp-table">
+            <thead>
+              <tr>
+                <th>Job</th>
+                <th>Last run (IST)</th>
+                <th>Status</th>
+                <th>Duration</th>
+                <th>Result / Error</th>
+              </tr>
+            </thead>
+            <tbody>
+              {scheduledJobs.length === 0 ? (
+                <tr><td colSpan={5} className="text-[var(--mu)]">No job runs recorded yet.</td></tr>
+              ) : (
+                scheduledJobs.map((job) => (
+                  <tr key={job.job_name}>
+                    <td className="font-num font-medium">{job.job_name}</td>
+                    <td className="font-num">{job.last_run_at ? formatIstDateTime(job.last_run_at) : 'Never'}</td>
+                    <td>
+                      <span className={job.last_status === 'ok' ? 'text-[var(--ok)]' : job.last_status === 'error' ? 'text-[var(--bad)]' : 'text-[var(--mu)]'}>
+                        {job.last_status}
+                      </span>
+                    </td>
+                    <td className="font-num">{job.duration_ms !== null ? `${job.duration_ms} ms` : '—'}</td>
+                    <td className="whitespace-normal text-[var(--mu)]">
+                      {job.last_error || (job.last_summary ? JSON.stringify(job.last_summary) : '—')}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
       </div>
     </div>

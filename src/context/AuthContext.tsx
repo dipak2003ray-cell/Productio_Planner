@@ -19,6 +19,7 @@ export interface SetupStatus {
   databaseConnected: boolean;
   hasActiveUsers: boolean;
   envAdminConfigured?: boolean;
+  authenticated?: boolean;
   envAdminError?: string;
   error?: string;
 }
@@ -86,7 +87,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     let active = true;
     (async () => {
       const s = await refreshSetupStatus();
-      if (s.databaseConfigured && s.databaseConnected) {
+      if (s.databaseConfigured && s.databaseConnected && s.authenticated !== false) {
         try {
           const me = await apiFetch<{
             user: UserProfile;

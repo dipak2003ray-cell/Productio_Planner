@@ -160,10 +160,16 @@ export function createApiApp(): express.Express {
       return;
     }
     let safeErrMsg = String(pgErr?.message || 'Unexpected error');
-    for (const secretKey of ['GEMINI_API_KEY', 'SCHEDULER_SECRET', 'DATABASE_URL', 'ADMIN_PASSWORD']) {
+    for (const secretKey of ['GEMINI_API_KEY', 'SCHEDULER_SECRET', 'DATABASE_URL', 'ADMIN_PASSWORD', 'MAIL_APP_PASSWORD', 'SMTP_PASSWORD']) {
       const secretVal = (process.env[secretKey] || '').trim();
-      if (secretVal && secretVal.length >= 6) {
+      if (secretVal && secretVal.length >= 4) {
         safeErrMsg = safeErrMsg.split(secretVal).join('[redacted]');
+        if (secretKey === 'MAIL_APP_PASSWORD') {
+          const noSpaces = secretVal.replace(/ /g, '');
+          if (noSpaces.length >= 4 && noSpaces !== secretVal) {
+            safeErrMsg = safeErrMsg.split(noSpaces).join('[redacted]');
+          }
+        }
       }
     }
     console.error(JSON.stringify({ level: 'error', msg: safeErrMsg, at: new Date().toISOString() }));

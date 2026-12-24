@@ -13,6 +13,7 @@ import {
   startFloorOperationTx,
   updateFloorQuantityTx,
 } from '../stage6/service.js';
+import { sendCriticalAlertEmailsForNewAlerts } from '../email/service.js';
 
 export const floorRouter = Router();
 const guard = [requireAuth, requireCsrf] as const;
@@ -203,6 +204,9 @@ floorRouter.post('/operations/:id/problem', ...guard, requireCapability('operato
     const out = await withTransaction((client) =>
       reportFloorProblemTx(client, String(req.params.id), req.user!, parsed.data),
     );
+    if (parsed.data.type === 'Machine breakdown') {
+      void sendCriticalAlertEmailsForNewAlerts().catch(() => {});
+    }
     res.status(201).json(out);
   } catch (err) {
     sendErr(res, err, next);

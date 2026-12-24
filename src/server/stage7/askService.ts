@@ -468,10 +468,16 @@ export async function clearUserAskConversation(userId: string): Promise<void> {
 
 export function redactSecrets(input: string): string {
   let out = String(input || '');
-  for (const keyName of ['GEMINI_API_KEY', 'SCHEDULER_SECRET', 'DATABASE_URL', 'ADMIN_PASSWORD']) {
+  for (const keyName of ['GEMINI_API_KEY', 'SCHEDULER_SECRET', 'DATABASE_URL', 'ADMIN_PASSWORD', 'MAIL_APP_PASSWORD', 'SMTP_PASSWORD']) {
     const val = (process.env[keyName] || '').trim();
-    if (val && val.length >= 6) {
+    if (val && val.length >= 4) {
       out = out.split(val).join('[redacted]');
+      if (keyName === 'MAIL_APP_PASSWORD') {
+        const noSpaces = val.replace(/ /g, '');
+        if (noSpaces.length >= 4 && noSpaces !== val) {
+          out = out.split(noSpaces).join('[redacted]');
+        }
+      }
     }
   }
   return out;

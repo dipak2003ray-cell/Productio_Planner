@@ -395,3 +395,32 @@ None of the items below have been removed yet; listed for owner sign-off:
 | Auto-plan (`executeAutoPlanComputation`, heuristic + local search) | 31.8 | `<= 10,000 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
 
 - **Note:** `tests/stage7.intelligence.test.ts` prints the JSON `results` array with exact measured millisecond timings against each target when executed in GitHub Actions (`REQUIRE_DB_TESTS: "1"`). Copy those real CI values into the `Measured (ms)` column after the run.
+
+---
+
+## Container Verification & Real SMTP Delivery Addendum
+
+### 1. Container Verification (Separate CI Job)
+- Added a **new separate job `container-and-smtp-verify`** to `.github/workflows/stage1-ci.yml` without modifying any existing job or step in `stage1-verify`.
+- Builds `Dockerfile` (updated `CMD` to invoke `./node_modules/.bin/tsx server.ts` directly under non-root `USER node`; `server.ts` dynamically imports `vite` only when `!isProd`) against throwaway PostgreSQL 16 and verifies:
+  - `GET /health` returns `200`, `ok: true`, and numeric `queue_counts`
+  - `GET /` serves the HTML login page (`200`)
+  - `GET /docs` and `GET /docs/01_Specification_v1_3_text.md` return `404`
+  - `POST /api/internal/jobs/alert-digest` returns `401` without secret (when `SCHEDULER_SECRET` is set) and `503` when `SCHEDULER_SECRET` is unset
+  - Container runs as a non-root user (`id -u != 0`)
+- Also runs `tests/smtp.email.test.ts` with `REQUIRE_DB_TESTS: "1"` against an in-process fake TCP SMTP server.
+- Updated `docs/DEPLOYMENT.md` and `.env.example` with `MAIL_ADDRESS`, `MAIL_APP_PASSWORD`, optional `SMTP_*` overrides (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM`), optional `APP_URL`, `scheduled_job_runs` notes, and secret rotation steps.
+
+### 2. Real SMTP Email Delivery (Sections 14.4 & 18.3)
+- Implemented zero-dependency RFC 5321 SMTP client (`src/server/email/smtp.ts`) with simplified Gmail defaults:
+  - **Primary two-secret setup:** `MAIL_ADDRESS` and `MAIL_APP_PASSWORD` automatically default to `smtp.gmail.com`, port `587`, `STARTTLS`, and sender `Production Planner <MAIL_ADDRESS>` (also normalizes Google's 16-char `xxxx xxxx xxxx xxxx` App Password spacing).
+  - **Optional overrides:** `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, and `SMTP_FROM` remain optional overrides for non-Gmail providers or local/CI test relays.
+- Implemented `src/server/email/service.ts` + migration `src/server/db/migrations/008_smtp_and_job_runs.sql`:
+  - **User invitations & password resets:** 3-day links via `POST /api/users`, `POST /api/users/:id/resend-invite`, and `POST /api/users/:id/reset-password`; accepted via `GET /api/auth/invite-status`, `POST /api/auth/set-password`, and `/set-password` (`SetPasswordPage`).
+  - **Critical alerts emailed once:** `alerts.critical_email_sent_at` ensures each open Critical alert is emailed once when first raised (only when `alert_email_enabled` is true), routed to active users matching Section 18.1 Notified roles and `division_scope`, with subject `[Planner] <severity>: <message>` and a link.
+  - **08:00 IST warnings digest:** `alert-digest` emails each active user only open `Warning` alerts matching their role and `division_scope`.
+  - **Graceful unconfigured behavior & test email:** when `MAIL_ADDRESS`/`MAIL_APP_PASSWORD` (and overrides) are unset, the app keeps working and shows in **Settings** that email is off along with the exact list of alerts that are in-app only. When configured, **Settings** provides a **Send test email** button (`POST /api/admin/smtp-test`) sending to the Admin's own email with plain-language failure diagnostics (wrong password, 2-Step Verification missing, connection/TLS errors). `MAIL_APP_PASSWORD` and `SMTP_PASSWORD` are never logged, audited, or returned.
+
+### 3. Proposed Addition Awaiting Owner Approval
+- **Scheduled-job run history in Settings (`scheduled_job_runs` table, `GET /api/admin/scheduled-jobs`, Settings → Scheduled jobs):** Section 14.5 does **not** specify a place to display scheduled-job last run times and results (it only lists configuration settings keys and **Recompute history**). Implemented per explicit instruction and recorded here as a proposed specification addition awaiting owner approval.
+

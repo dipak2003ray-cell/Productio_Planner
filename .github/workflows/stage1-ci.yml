@@ -69,3 +69,139 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+  container-and-smtp-verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: ci_throwaway_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ci_user -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      CONTAINER_DB_URL: postgresql://ci_user:ci_throwaway_password@127.0.0.1:5432/planner_container
+      TEST_DATABASE_URL: postgresql://ci_user:ci_throwaway_password@127.0.0.1:5432/planner_smtp_test
+      SCHEDULER_SECRET: ci_throwaway_scheduler_secret_0123456789
+      REQUIRE_DB_TESTS: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Create container and SMTP test databases
+        env:
+          PGPASSWORD: ci_throwaway_password
+        run: |
+          psql -h 127.0.0.1 -U ci_user -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE planner_container;"
+          psql -h 127.0.0.1 -U ci_user -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE planner_smtp_test;"
+
+      - name: Build production Docker image
+        run: docker build -t production-planner:ci .
+
+      - name: Verify container with SCHEDULER_SECRET set
+        run: |
+          docker run -d \
+            --name pp-ci-with-secret \
+            --network host \
+            -e NODE_ENV=production \
+            -e PORT=3000 \
+            -e DATABASE_URL="${CONTAINER_DB_URL}" \
+            -e ADMIN_EMAIL=ci-admin@example.com \
+            -e ADMIN_PASSWORD=CiThrowawayAdmin#2026 \
+            -e SCHEDULER_SECRET="${SCHEDULER_SECRET}" \
+            production-planner:ci
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3000/health > /tmp/health.json; then
+              break
+            fi
+            sleep 1
+          done
+          cat /tmp/health.json
+          node -e "
+            const fs = require('node:fs');
+            const h = JSON.parse(fs.readFileSync('/tmp/health.json', 'utf8'));
+            if (h.ok !== true) throw new Error('Expected health ok=true, got ' + JSON.stringify(h));
+            if (typeof h.queue_counts?.queued !== 'number' || typeof h.queue_counts?.running !== 'number') {
+              throw new Error('Expected numeric queue_counts, got ' + JSON.stringify(h.queue_counts));
+            }
+          "
+
+          LOGIN_HTML=$(curl -sS -w "\n%{http_code}" http://127.0.0.1:3000/)
+          LOGIN_CODE=$(echo "${LOGIN_HTML}" | tail -n1)
+          test "${LOGIN_CODE}" = "200"
+          echo "${LOGIN_HTML}" | grep -qi "html"
+
+          DOCS_CODE=$(curl -sS -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/docs)
+          test "${DOCS_CODE}" = "404"
+          DOCS_FILE_CODE=$(curl -sS -o /dev/null -w "%{http_code}" http://127.0.0.1:3000/docs/01_Specification_v1_3_text.md)
+          test "${DOCS_FILE_CODE}" = "404"
+
+          UNAUTH_CODE=$(curl -sS -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:3000/api/internal/jobs/alert-digest)
+          test "${UNAUTH_CODE}" = "401"
+
+          UID_OUT=$(docker exec pp-ci-with-secret id -u)
+          echo "Container UID: ${UID_OUT}"
+          test "${UID_OUT}" != "0"
+
+          docker rm -f pp-ci-with-secret
+
+      - name: Verify container without SCHEDULER_SECRET fails closed (503)
+        run: |
+          docker run -d \
+            --name pp-ci-no-secret \
+            --network host \
+            -e NODE_ENV=production \
+            -e PORT=3001 \
+            -e DATABASE_URL="${CONTAINER_DB_URL}" \
+            production-planner:ci
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:3001/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          NO_SECRET_CODE=$(curl -sS -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:3001/api/internal/jobs/alert-digest)
+          echo "No-secret status: ${NO_SECRET_CODE}"
+          test "${NO_SECRET_CODE}" = "503"
+
+          docker rm -f pp-ci-no-secret
+
+      - name: Run SMTP email and scheduled-job history tests against fake SMTP server
+        env:
+          DATABASE_URL: postgresql://ci_user:ci_throwaway_password@127.0.0.1:5432/planner_container
+        run: |
+          set -o pipefail
+          npx tsx --test --test-concurrency=1 --test-reporter=tap tests/smtp.email.test.ts | tee smtp-test.tap
+          SKIPPED=$(grep -E '^# skipped ' smtp-test.tap | awk '{print $3}' || echo "0")
+          if [ "${SKIPPED:-0}" != "0" ] || grep -q '# SKIP' smtp-test.tap; then
+            echo "ERROR: One or more SMTP tests were skipped."
+            exit 1
+          fi
+          rm -f smtp-test.tap
+
+      - name: Cleanup containers
+        if: always()
+        run: docker rm -f pp-ci-with-secret pp-ci-no-secret 2>/dev/null || true
+

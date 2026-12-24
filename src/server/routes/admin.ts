@@ -7,6 +7,8 @@ import { ROLES, SETTINGS_DEFINITIONS } from '../../shared/constants.js';
 import { generateOpaqueToken, hashPassword, hashToken } from '../auth/password.js';
 import { enqueuePlanningJob } from '../planning/queue.js';
 import { toIstDateOnly } from '../../shared/orders.js';
+import { getSmtpStatus, isSmtpConfigured, sendPasswordResetEmail, sendTestEmailToAdmin, sendUserInvitationEmail } from '../email/service.js';
+import { SCHEDULED_JOB_NAMES } from '../stage7/schedulerJobs.js';
 
 export const adminRouter = Router();
 const guard = [requireAuth, requireCsrf] as const;
@@ -263,6 +265,90 @@ adminRouter.post('/settings/recompute-history', ...guard, requireCapability('set
   }
 });
 
+// Email configuration status (Admin only, never exposes MAIL_APP_PASSWORD / SMTP_PASSWORD)
+adminRouter.get('/admin/smtp-status', ...guard, requireCapability('settings_users', 'view'), (_req, res) => {
+  res.json(getSmtpStatus());
+});
+
+// Send a test email to the signed-in Admin's own address (Admin only)
+adminRouter.post('/admin/smtp-test', ...guard, requireCapability('settings_users', 'edit'), async (req, res, next) => {
+  try {
+    const adminEmail = (req.user?.email || '').trim();
+    const adminName = (req.user?.name || 'Admin').trim();
+    if (!adminEmail || !adminEmail.includes('@')) {
+      res.status(422).json({
+        error: { code: 'invalid_admin_email', message: 'Your Admin account does not have a valid email address.' },
+      });
+      return;
+    }
+    if (!isSmtpConfigured()) {
+      const status = getSmtpStatus();
+      res.status(422).json({
+        error: { code: 'email_not_configured', message: status.message },
+      });
+      return;
+    }
+    const origin = req.get('origin') || `${req.protocol}://${req.get('host')}`;
+    const result = await sendTestEmailToAdmin({
+      to: adminEmail,
+      name: adminName,
+      requestOrigin: origin,
+    });
+    await writeAuditLog({
+      userId: req.user!.id,
+      entity: 'email_test',
+      entityId: req.user!.id,
+      action: 'Create',
+      after: {
+        to: adminEmail,
+        ok: result.ok,
+        ...(result.ok ? {} : { error: result.message }),
+      },
+    });
+    if (!result.ok) {
+      res.status(422).json({
+        error: { code: 'smtp_test_failed', message: result.message },
+      });
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Scheduled job run history (Admin only — proposed addition to Section 14.5)
+adminRouter.get('/admin/scheduled-jobs', ...guard, requireCapability('settings_users', 'view'), async (_req, res, next) => {
+  try {
+    const r = await query<{
+      job_name: string;
+      last_run_at: Date;
+      last_status: string;
+      last_summary: unknown;
+      last_error: string | null;
+      duration_ms: number;
+    }>(
+      `SELECT job_name, last_run_at, last_status, last_summary, last_error, duration_ms
+         FROM scheduled_job_runs`,
+    );
+    const byName = new Map(r.rows.map((row) => [row.job_name, row]));
+    const items = SCHEDULED_JOB_NAMES.map((name) => {
+      const row = byName.get(name);
+      return {
+        job_name: name,
+        last_run_at: row?.last_run_at ? row.last_run_at.toISOString() : null,
+        last_status: row?.last_status ?? 'never',
+        last_summary: row?.last_summary ?? null,
+        last_error: row?.last_error ?? null,
+        duration_ms: row?.duration_ms ?? null,
+      };
+    });
+    res.json({ items });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ============================================================
 // Users and Roles (14.4, Admin only)
 // ============================================================
@@ -343,9 +429,26 @@ adminRouter.post('/users', ...guard, requireCapability('settings_users', 'edit')
       return ins.rows[0];
     });
 
+    let emailSent = false;
+    let emailNotice: string | undefined;
+    if (!pwHash) {
+      const origin = req.get('origin') || `${req.protocol}://${req.get('host')}`;
+      const mail = await sendUserInvitationEmail({
+        to: email,
+        name: d.name,
+        token: inviteToken,
+        expiresDays: 3,
+        requestOrigin: origin,
+      });
+      emailSent = mail.sent;
+      emailNotice = mail.notice;
+    }
+
     res.status(201).json({
       user: created,
       invite_link_expires_days: pwHash ? null : 3,
+      email_sent: emailSent,
+      ...(emailNotice ? { email_notice: emailNotice } : {}),
     });
   } catch (err) {
     next(err);
@@ -464,6 +567,114 @@ adminRouter.post('/users/:id/reactivate', ...guard, requireCapability('settings_
       await writeAuditLog({ userId: req.user!.id, entity: 'user', entityId: id, action: 'Update', after: { is_active: true } }, client);
     });
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/users/:id/resend-invite', ...guard, requireCapability('settings_users', 'edit'), async (req, res, next) => {
+  try {
+    const id = String(req.params.id);
+    const inviteToken = generateOpaqueToken();
+    const inviteHash = hashToken(inviteToken);
+
+    const user = await withTransaction(async (client) => {
+      const r = await client.query<{ id: string; name: string; email: string; is_active: boolean; status: string }>(
+        `SELECT id, name, email, is_active, status FROM users WHERE id = $1 LIMIT 1`,
+        [id],
+      );
+      const u = r.rows[0];
+      if (!u || !u.is_active || u.status !== 'Active') return null;
+
+      await client.query(
+        `UPDATE users
+            SET invite_token_hash = $2,
+                invite_expires_at = now() + interval '3 days',
+                updated_at = now(),
+                updated_by = $3
+          WHERE id = $1`,
+        [id, inviteHash, req.user!.id],
+      );
+      await writeAuditLog(
+        { userId: req.user!.id, entity: 'user', entityId: id, action: 'Update', after: { invitation_resent: true } },
+        client,
+      );
+      return u;
+    });
+
+    if (!user) {
+      res.status(404).json({ error: { code: 'not_found', message: 'Active user not found.' } });
+      return;
+    }
+
+    const origin = req.get('origin') || `${req.protocol}://${req.get('host')}`;
+    const mail = await sendUserInvitationEmail({
+      to: user.email,
+      name: user.name,
+      token: inviteToken,
+      expiresDays: 3,
+      requestOrigin: origin,
+    });
+    res.json({
+      ok: true,
+      invite_link_expires_days: 3,
+      email_sent: mail.sent,
+      email_notice: mail.notice,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/users/:id/reset-password', ...guard, requireCapability('settings_users', 'edit'), async (req, res, next) => {
+  try {
+    const id = String(req.params.id);
+    const resetToken = generateOpaqueToken();
+    const resetHash = hashToken(resetToken);
+
+    const user = await withTransaction(async (client) => {
+      const r = await client.query<{ id: string; name: string; email: string; is_active: boolean; status: string }>(
+        `SELECT id, name, email, is_active, status FROM users WHERE id = $1 LIMIT 1`,
+        [id],
+      );
+      const u = r.rows[0];
+      if (!u || !u.is_active || u.status !== 'Active') return null;
+
+      await client.query(
+        `UPDATE users
+            SET reset_token_hash = $2,
+                reset_expires_at = now() + interval '3 days',
+                updated_at = now(),
+                updated_by = $3
+          WHERE id = $1`,
+        [id, resetHash, req.user!.id],
+      );
+      await writeAuditLog(
+        { userId: req.user!.id, entity: 'user', entityId: id, action: 'Update', after: { password_reset_requested: true } },
+        client,
+      );
+      return u;
+    });
+
+    if (!user) {
+      res.status(404).json({ error: { code: 'not_found', message: 'Active user not found.' } });
+      return;
+    }
+
+    const origin = req.get('origin') || `${req.protocol}://${req.get('host')}`;
+    const mail = await sendPasswordResetEmail({
+      to: user.email,
+      name: user.name,
+      token: resetToken,
+      expiresDays: 3,
+      requestOrigin: origin,
+    });
+    res.json({
+      ok: true,
+      reset_link_expires_days: 3,
+      email_sent: mail.sent,
+      email_notice: mail.notice,
+    });
   } catch (err) {
     next(err);
   }

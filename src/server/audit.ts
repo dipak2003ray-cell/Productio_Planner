@@ -22,6 +22,10 @@ const REDACT_KEYS = new Set([
   'api_key',
   'apikey',
   'scheduler_secret',
+  'mail_app_password',
+  'smtp_password',
+  'smtp_user',
+  'token',
   'authorization',
   'x-scheduler-secret',
 ]);

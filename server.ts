@@ -2,17 +2,12 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createServer as createViteServer } from 'vite';
 import { createApiApp } from './src/server/app.js';
-import { isDatabaseConfigured, query } from './src/server/db/pool.js';
+import { isDatabaseConfigured } from './src/server/db/pool.js';
 import { runMigrations } from './src/server/db/migrate.js';
 import { ensureEnvAdminUser } from './src/server/auth/routes.js';
-import { runHoldAutoExpiryJob, runHoldEndingSoonAlertJob } from './src/server/orders/service.js';
 import { startPlanningJobWorker } from './src/server/planning/queue.js';
-import { runAlertEvaluator } from './src/server/stage5/service.js';
-import { runDailyCapitalSnapshotJob } from './src/server/stage6/service.js';
-import { runDurationLearningJob } from './src/server/stage7/durationLearning.js';
-import { runAlertDigestJob, runRetentionCleanupJob } from './src/server/stage7/schedulerJobs.js';
+import { executeScheduledJob } from './src/server/stage7/schedulerJobs.js';
 import { redactSecrets } from './src/server/stage7/askService.js';
 import { toIstDateOnly } from './src/shared/orders.js';
 
@@ -34,8 +29,8 @@ async function startServer() {
       await ensureEnvAdminUser();
       const runHoldChecks = async () => {
         try {
-          await runHoldAutoExpiryJob();
-          await runHoldEndingSoonAlertJob();
+          await executeScheduledJob('hold-expiry');
+          await executeScheduledJob('hold-ending-soon');
         } catch (err) {
           console.error(JSON.stringify({ level: 'error', msg: 'Hold background job failed', detail: redactSecrets(err instanceof Error ? err.message : String(err)) }));
         }
@@ -49,25 +44,25 @@ async function startServer() {
       let lastRetentionIstDate = '';
       const runPeriodicStage6Jobs = async () => {
         try {
-          await runAlertEvaluator({ query });
+          await executeScheduledJob('alert-evaluate');
           const nowIst = new Date(Date.now() + 330 * 60_000);
           const istDate = toIstDateOnly(new Date());
           const istMinOfDay = nowIst.getUTCHours() * 60 + nowIst.getUTCMinutes();
           if (istMinOfDay >= 30 && lastCapitalSnapIstDate !== istDate) {
             lastCapitalSnapIstDate = istDate;
-            await runDailyCapitalSnapshotJob();
+            await executeScheduledJob('capital-snapshot');
           }
           if (istMinOfDay >= 60 && lastDurationLearningIstDate !== istDate) {
             lastDurationLearningIstDate = istDate;
-            await runDurationLearningJob();
+            await executeScheduledJob('duration-learning');
           }
           if (istMinOfDay >= 480 && lastDigestIstDate !== istDate) {
             lastDigestIstDate = istDate;
-            await runAlertDigestJob();
+            await executeScheduledJob('alert-digest');
           }
           if (istMinOfDay >= 90 && lastRetentionIstDate !== istDate) {
             lastRetentionIstDate = istDate;
-            await runRetentionCleanupJob();
+            await executeScheduledJob('retention-cleanup');
           }
         } catch (err) {
           console.error(JSON.stringify({ level: 'error', msg: 'Periodic scheduled job failed', detail: redactSecrets(err instanceof Error ? err.message : String(err)) }));
@@ -96,8 +91,9 @@ async function startServer() {
   }
 
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, allowedHosts: true },
+      server: { middlewareMode: true, allowedHosts: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

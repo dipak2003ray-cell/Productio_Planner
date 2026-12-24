@@ -3,6 +3,7 @@ import { assertSeparateTestDatabase, closePool, getPool } from '../../src/server
 import { runMigrations } from '../../src/server/db/migrate.js';
 
 const NON_SYSTEM_TABLES = [
+  'scheduled_job_runs',
   'audit_logs',
   'ask_messages',
   'ask_conversations',

@@ -1,7 +1,8 @@
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useAuth } from './context/AuthContext';
 import { AppShell } from './components/AppShell';
 import { LoginPage } from './pages/LoginPage';
+import { SetPasswordPage } from './pages/SetPasswordPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { CalendarsPage } from './pages/CalendarsPage';
 import { ImportPage } from './pages/ImportPage';
@@ -46,6 +47,11 @@ function Guarded({ cap, children }: { cap: Capability; children: React.ReactNode
 
 export function App() {
   const { user, loading } = useAuth();
+  const location = useLocation();
+
+  if (location.pathname === '/set-password') {
+    return <SetPasswordPage />;
+  }
 
   if (loading) {
     return (

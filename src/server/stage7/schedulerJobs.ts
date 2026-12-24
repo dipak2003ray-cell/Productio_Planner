@@ -4,8 +4,9 @@ import { runHoldAutoExpiryJob, runHoldEndingSoonAlertJob } from '../orders/servi
 import { releaseAllDueBatchesTx, runAlertEvaluator } from '../stage5/service.js';
 import { runDailyCapitalSnapshotJob } from '../stage6/service.js';
 import { recoverStuckJobs } from '../planning/queue.js';
+import { sendCriticalAlertEmailsForNewAlerts, sendWarningsDigestEmails } from '../email/service.js';
+import { redactSecrets, runAskRetentionJob } from './askService.js';
 import { runDurationLearningJob } from './durationLearning.js';
-import { runAskRetentionJob } from './askService.js';
 
 export const SCHEDULED_JOB_NAMES = [
   'hold-expiry',
@@ -70,7 +71,8 @@ export async function runRetentionCleanupJob(now: Date = new Date()) {
 }
 
 /**
- * Daily 08:00 IST Alert Digest summary builder (no live SMTP in Stage 7; returns structured digest).
+ * Daily 08:00 IST warnings digest (Section 18.3).
+ * Sends one email per active user scoped by role and division when SMTP and alert_email_enabled are active.
  */
 export async function runAlertDigestJob(now: Date = new Date()) {
   const res = await query<{ severity: string; alert_type: string; cnt: string }>(
@@ -81,9 +83,15 @@ export async function runAlertDigestJob(now: Date = new Date()) {
       ORDER BY severity, alert_type`,
   );
   const totalOpen = res.rows.reduce((sum, r) => sum + Number(r.cnt), 0);
+  const mailResult = await sendWarningsDigestEmails(now);
+
   return {
     generated_at: now.toISOString(),
-    delivery: 'stub_no_smtp',
+    delivery: mailResult.skipped ? `skipped:${mailResult.skipped}` : 'smtp',
+    emails_sent: mailResult.sent,
+    email_recipients: mailResult.recipients,
+    email_failed: mailResult.failed,
+    total_warnings: mailResult.total_warnings,
     total_open_alerts: totalOpen,
     by_type: res.rows.map((r) => ({ severity: r.severity, alert_type: r.alert_type, count: Number(r.cnt) })),
   };
@@ -96,30 +104,118 @@ async function getSystemAdminUserId(): Promise<string | null> {
   return res.rows[0]?.id ?? null;
 }
 
+async function recordScheduledJobRun(params: {
+  jobName: ScheduledJobName;
+  status: 'ok' | 'error' | 'skipped';
+  summary?: Record<string, unknown> | null;
+  error?: string | null;
+  durationMs: number;
+  runAt: Date;
+}): Promise<void> {
+  try {
+    await query(
+      `INSERT INTO scheduled_job_runs (job_name, last_run_at, last_status, last_summary, last_error, duration_ms, updated_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5, $6, now())
+       ON CONFLICT (job_name) DO UPDATE
+         SET last_run_at = EXCLUDED.last_run_at,
+             last_status = EXCLUDED.last_status,
+             last_summary = EXCLUDED.last_summary,
+             last_error = EXCLUDED.last_error,
+             duration_ms = EXCLUDED.duration_ms,
+             updated_at = now()`,
+      [
+        params.jobName,
+        params.runAt.toISOString(),
+        params.status,
+        params.summary ? JSON.stringify(params.summary) : null,
+        params.error ? redactSecrets(params.error).slice(0, 500) : null,
+        Math.max(0, Math.round(params.durationMs)),
+      ],
+    );
+  } catch (err) {
+    // Never mask original job outcome if run-history table is missing during partial bootstrap
+    console.error(JSON.stringify({
+      level: 'error',
+      msg: 'Failed to record scheduled job run',
+      job: params.jobName,
+      detail: redactSecrets(err instanceof Error ? err.message : String(err)),
+    }));
+  }
+}
+
 export async function executeScheduledJob(name: ScheduledJobName, now: Date = new Date()): Promise<Record<string, unknown>> {
-  switch (name) {
-    case 'hold-expiry':
-      return await runHoldAutoExpiryJob(now);
-    case 'hold-ending-soon':
-      return await runHoldEndingSoonAlertJob(now);
-    case 'release-due-batches': {
-      const adminId = await getSystemAdminUserId();
-      if (!adminId) return { count: 0, released: [], skipped: 'no_admin_user' };
-      return await withTransaction((client) => releaseAllDueBatchesTx(client, adminId, now));
+  const started = Date.now();
+  try {
+    let result: Record<string, unknown>;
+    switch (name) {
+      case 'hold-expiry':
+        result = await runHoldAutoExpiryJob(now);
+        break;
+      case 'hold-ending-soon':
+        result = await runHoldEndingSoonAlertJob(now);
+        break;
+      case 'release-due-batches': {
+        const adminId = await getSystemAdminUserId();
+        if (!adminId) {
+          result = { count: 0, released: [], skipped: 'no_admin_user' };
+          await recordScheduledJobRun({
+            jobName: name,
+            status: 'skipped',
+            summary: result,
+            durationMs: Date.now() - started,
+            runAt: now,
+          });
+          return result;
+        }
+        result = await withTransaction((client) => releaseAllDueBatchesTx(client, adminId, now));
+        break;
+      }
+      case 'alert-evaluate': {
+        const evaluated = await runAlertEvaluator({ query }, now);
+        const criticalEmail = await sendCriticalAlertEmailsForNewAlerts();
+        result = { ...evaluated, critical_email: criticalEmail };
+        break;
+      }
+      case 'alert-digest':
+        result = await runAlertDigestJob(now);
+        break;
+      case 'capital-snapshot':
+        result = await runDailyCapitalSnapshotJob();
+        break;
+      case 'duration-learning':
+        result = await runDurationLearningJob(now);
+        break;
+      case 'recover-stuck-jobs': {
+        const recovered = await recoverStuckJobs(undefined, { silent: true });
+        result = { recovered };
+        break;
+      }
+      case 'retention-cleanup':
+        result = await runRetentionCleanupJob(now);
+        break;
     }
-    case 'alert-evaluate':
-      return await runAlertEvaluator({ query }, now);
-    case 'alert-digest':
-      return await runAlertDigestJob(now);
-    case 'capital-snapshot':
-      return await runDailyCapitalSnapshotJob();
-    case 'duration-learning':
-      return await runDurationLearningJob(now);
-    case 'recover-stuck-jobs': {
-      const recovered = await recoverStuckJobs(undefined, { silent: true });
-      return { recovered };
-    }
-    case 'retention-cleanup':
-      return await runRetentionCleanupJob(now);
+
+    const status: 'ok' | 'skipped' =
+      typeof result.delivery === 'string' && result.delivery.startsWith('skipped:')
+        ? 'skipped'
+        : 'ok';
+    await recordScheduledJobRun({
+      jobName: name,
+      status,
+      summary: result,
+      durationMs: Date.now() - started,
+      runAt: now,
+    });
+    return result;
+  } catch (err) {
+    const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+    await recordScheduledJobRun({
+      jobName: name,
+      status: 'error',
+      error: safeMsg,
+      durationMs: Date.now() - started,
+      runAt: now,
+    });
+    throw err;
   }
 }

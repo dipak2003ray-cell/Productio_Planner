@@ -35,6 +35,9 @@ ADMIN_EMAIL=admin@example.com
 ADMIN_PASSWORD=<min-10-char-strong-password>
 SCHEDULER_SECRET=<64-hex-chars-from-openssl-rand-hex-32>
 GEMINI_API_KEY=<optional-server-side-key>
+MAIL_ADDRESS=<your-gmail-address@gmail.com>
+MAIL_APP_PASSWORD=<16-char-google-app-password>
+APP_URL=https://planner.example.com
 ```
 
 On startup, the server:
@@ -56,6 +59,10 @@ Configure these via your host secrets manager (never commit values to git):
 | `NODE_ENV` | Yes | Set to `production` to enable HSTS, production cookies, and static serving from `dist/`. |
 | `GEMINI_API_KEY` | Optional | Server-side key enabling the Ask assistant panel (Section 15.5). When unset, Ask clearly reports that it is not configured. |
 | `SCHEDULER_SECRET` | Yes (for cron) | High-entropy secret (32+ random bytes) authenticating external cron calls to `/api/internal/jobs/*`. Fails closed (`503`) if unset. |
+| `MAIL_ADDRESS` | Optional | Gmail address used for sending alerts, digests, and user invitations with display name `Production Planner` via `smtp.gmail.com:587` (STARTTLS). |
+| `MAIL_APP_PASSWORD` | Optional | Google 16-character App Password for `MAIL_ADDRESS` (never logged, audited, or returned by any API). |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` | Optional | Provider overrides if not using Gmail defaults (`smtp.gmail.com`, port `587`, `STARTTLS`, sender `Production Planner <MAIL_ADDRESS>`). |
+| `APP_URL` | Optional | Public `https://...` base URL used for links inside emails (invite, reset, alerts). |
 | `TEST_DATABASE_URL` | CI only | Separate empty PostgreSQL database for automated tests. Never set this to the production database. |
 | `REQUIRE_DB_TESTS` | CI only | Set to `1` in CI to fail instead of skipping DB integration suites when `TEST_DATABASE_URL` is absent. |
 
@@ -93,7 +100,7 @@ Every scheduled job is idempotent (safe to retry) and exposed as a secret-protec
 | `POST /api/internal/jobs/hold-ending-soon` | Daily `08:00 IST` (`02:30 UTC`) | Raises `A22` once per order for holds ending tomorrow (IST). |
 | `POST /api/internal/jobs/release-due-batches` | Every 15 minutes | Releases `Planned` batches whose planned release date has arrived. |
 | `POST /api/internal/jobs/alert-evaluate` | Every 10 minutes | Evaluates and auto-resolves open alerts (`A01`–`A23`). |
-| `POST /api/internal/jobs/alert-digest` | Daily `08:00 IST` (`02:30 UTC`) | Builds daily open-alert summary (SMTP delivery disabled in Stage 7). |
+| `POST /api/internal/jobs/alert-digest` | Daily `08:00 IST` (`02:30 UTC`) | Sends daily 08:00 IST open-warnings digest email scoped by role and division (Section 18.3). Skips cleanly when SMTP or `alert_email_enabled` is off. |
 | `POST /api/internal/jobs/capital-snapshot` | Daily `00:30 IST` (`19:00 UTC` prev day) | Writes `capital_daily` snapshot rows in integer paise. |
 | `POST /api/internal/jobs/duration-learning` | Daily `01:00 IST` (`19:30 UTC` prev day) | Updates `duration_suggestions` (last 90 days, >=5 completed ops; never auto-applies). |
 | `POST /api/internal/jobs/recover-stuck-jobs` | Every 10 minutes | Marks planning jobs stuck past `job_stuck_timeout_minutes` as failed. |
@@ -106,6 +113,8 @@ Example cron entry:
 ```
 
 The server also runs an in-process fallback loop for single-container deployments. In multi-instance deployments, trigger jobs from one external scheduler so executions are centralized and monitored.
+
+Every run records its timestamp, status (`ok`, `error`, or `skipped`), duration, and summary/error in `scheduled_job_runs`, visible to Admins in **Settings → Scheduled jobs** (proposed addition beyond Section 14.5).
 
 ## 5. Backups, Point-in-Time Recovery & Restore Drill
 
@@ -146,12 +155,17 @@ Rotate secrets quarterly and immediately after any suspected exposure:
 4. **`ADMIN_EMAIL` / `ADMIN_PASSWORD`**:
    - Change the password inside the application (`Change password`) or reset via Admin account controls.
    - Update `ADMIN_PASSWORD` in Secrets only if bootstrap automation relies on it.
-5. **`TEST_DATABASE_URL`**:
+5. **`MAIL_APP_PASSWORD` / `SMTP_PASSWORD`**:
+   - Issue a new Google App Password (or provider SMTP password).
+   - Update `MAIL_APP_PASSWORD` (or `SMTP_PASSWORD`) in Secrets and restart/redeploy containers.
+   - Revoke the old App Password in Google Account security settings.
+6. **`TEST_DATABASE_URL`**:
    - Rotate CI test database credentials independently from production; never share credentials between environments.
 
 ## 7. Security Notes
 
 - Keep `/docs` out of production containers and reverse proxies (also blocked in Express with HTTP `404`).
 - Terminate TLS at the reverse proxy/load balancer so `Strict-Transport-Security` and `Secure` session cookies operate over HTTPS.
+- The container runs as the non-root `node` user and invokes `./node_modules/.bin/tsx server.ts` directly.
 - ERP sync (`src/server/stage7/erpAdapter.ts`) is currently a disabled stub and performs no outbound calls.
-- Real SMTP email delivery is not enabled in Stage 7; `alert-digest` returns a structured summary only.
+- When `MAIL_ADDRESS` and `MAIL_APP_PASSWORD` (and custom `SMTP_*` overrides) are unset, the app stays operational and shows in **Settings** and **Users and Roles** that email is off and which alerts are in-app only. When configured, Admins can click **Send test email** in **Settings** to verify delivery to their own address. `MAIL_APP_PASSWORD` and `SMTP_PASSWORD` are never logged, audited, or returned in API responses.
