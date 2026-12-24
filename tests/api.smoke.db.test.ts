@@ -778,7 +778,11 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     assert.equal(ackAllRes.status, 200);
 
 
-    // Stuck-job recovery: stale 'running' job is marked 'failed', fresh 'running' job is untouched
+    // Stuck-job recovery: pause worker briefly so this test deterministically verifies recoverStuckJobs(10)
+    if (stopWorker) {
+      await stopWorker();
+      stopWorker = null;
+    }
     const staleJob = (await query<{ id: string }>(
       `INSERT INTO jobs_queue (job_type, status, payload, started_at, updated_at, created_by, updated_by)
        VALUES ('auto_plan', 'running', $1::jsonb, now() - interval '20 minutes', now() - interval '20 minutes', $2, $2)
@@ -799,17 +803,22 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     const freshRow = (await query<{ status: string }>(`SELECT status FROM jobs_queue WHERE id = $1`, [freshJob])).rows[0];
     assert.equal(freshRow.status, 'running');
     await checkRoute(adminC, 'POST', `/api/jobs/${freshJob}/cancel`, {});
+    stopWorker = startPlanningJobWorker(250);
 
     // 9. Stage 6 route coverage: Shop Floor, Receipts Edit, Despatch, Close Order, Dashboard, Capital, Metrics, Exports & Recompute History
     const linkedOp = await createTempUserSession('Operator', `L_${tag}`, empId);
     const salesUser = await createTempUserSession('Sales', `SL_${tag}`);
     const financeUser = await createTempUserSession('Finance', `FN_${tag}`);
 
+    const mS6Id = (await query<{ id: string }>(
+      `INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, status) VALUES ($1, $2, $3, $4, $5, 'Available') RETURNING id`,
+      [`SMK-MS6-${tag}`, `Lathe S6 ${tag}`, mgAId, deptId, calId],
+    )).rows[0].id;
     const ordS6No = `SMK-S6-${tag}`;
     const ordS6Id = (await query<{ id: string }>(
       `INSERT INTO orders (order_no, order_type, customer_id, division_id, order_date, priority, status, confirmed_at, advance_received_paise, created_by, updated_by)
        VALUES ($1, 'Regular', $2, $3, CURRENT_DATE, 'Normal', 'Released', now(), 50000, $4, $4) RETURNING id`,
-      [custId, divId, adminC.userId],
+      [ordS6No, custId, divId, adminC.userId],
     )).rows[0].id;
     const olS6Id = (await query<{ id: string }>(
       `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date, unit_price_paise, created_by, updated_by)
@@ -834,12 +843,12 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
     await query(
       `INSERT INTO operation_schedules (operation_id, scenario_id, machine_id, planned_start, planned_end)
        VALUES ($1, $2, $3, now(), now() + interval '1 hour')`,
-      [opS6Id, liveScenId, mA1Id],
+      [opS6Id, liveScenId, mS6Id],
     );
     await query(
-      `INSERT INTO assignments (operation_id, scenario_id, employee_id, role, created_by, updated_by)
-       VALUES ($1, $2, $3, 'Operator', $4, $4)`,
-      [opS6Id, liveScenId, empId, adminC.userId],
+      `INSERT INTO assignments (operation_id, scenario_id, skill_id, employee_id, role, created_by, updated_by)
+       VALUES ($1, $2, $3, $4, 'Operator', $5, $5)`,
+      [opS6Id, liveScenId, skillId, empId, adminC.userId],
     );
     await query(
       `INSERT INTO material_issues (job_id, batch_id, rm_item_id, qty, issued_by, cost_paise, issued_at, created_by, updated_by)

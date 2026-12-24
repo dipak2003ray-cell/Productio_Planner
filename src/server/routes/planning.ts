@@ -620,9 +620,15 @@ planningRouter.post('/schedule/shift-plan/email', requireCapability('shift_plan'
       supervisor_name: string | null;
       supervisor_email: string | null;
     }>(
-      `SELECT d.id, d.name, sup.name AS supervisor_name, sup.email AS supervisor_email
+      `SELECT d.id, d.name, sup.name AS supervisor_name, sup_u.email AS supervisor_email
          FROM departments d
          LEFT JOIN employees sup ON sup.id = d.supervisor_employee_id AND sup.is_active = true
+         LEFT JOIN LATERAL (
+           SELECT u.email FROM users u
+            WHERE u.employee_id = sup.id AND u.is_active = true AND u.status = 'Active'
+            ORDER BY u.created_at ASC
+            LIMIT 1
+         ) sup_u ON true
         WHERE d.is_active = true
         ORDER BY d.name`,
     );

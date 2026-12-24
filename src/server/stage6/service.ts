@@ -546,11 +546,13 @@ export async function syncBatchAndOrderProgressTx(
 
   const allDesp = allB.rows.every((x) => x.status === 'Despatched');
   const anyDesp = allB.rows.some((x) => x.status === 'Despatched' || x.status === 'Partly despatched');
+  const allBatchesCompleted = allB.rows.every((x) => x.status === 'Completed' || x.status === 'Despatched');
   const anyInProg = allB.rows.some((x) => ['In progress', 'Completed'].includes(x.status));
 
   let nextOrderStatus = curOrderStatus;
   if (allDesp) nextOrderStatus = 'Despatched';
   else if (anyDesp) nextOrderStatus = 'Partly despatched';
+  else if (allBatchesCompleted) nextOrderStatus = 'Ready to despatch';
   else if (anyInProg) nextOrderStatus = 'In production';
 
   if (nextOrderStatus !== curOrderStatus) {
@@ -1281,14 +1283,11 @@ export async function recomputeOrderDespatchStatusTx(
   const oRes = await client.query<{ status: string }>(`SELECT status FROM orders WHERE id = $1 FOR UPDATE`, [orderId]);
   const curStatus = oRes.rows[0]?.status;
   if (curStatus && !['Cancelled', 'Closed', 'On hold', 'Draft'].includes(curStatus)) {
-    const targetOrderStatus =
-      orderStatus === 'Ready to despatch'
-        ? 'In production' // Schema CHECK allows ('Draft','Confirmed','On hold','Released','In production','Completed','Partly despatched','Despatched','Closed','Cancelled')
-        : orderStatus;
-    if (targetOrderStatus !== curStatus) {
+    // Migration 002 updated orders_status_check to include 'Ready to despatch'.
+    if (orderStatus !== curStatus) {
       await client.query(`UPDATE orders SET status = $2, updated_at = now(), updated_by = $3 WHERE id = $1`, [
         orderId,
-        targetOrderStatus,
+        orderStatus,
         userId,
       ]);
     }

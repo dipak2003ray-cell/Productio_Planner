@@ -574,8 +574,10 @@ describe('Stage 6 — DB Integration (T13–T16, T39, T45, Daily Capital & PDF/D
         `INSERT INTO users (name, email, role, employee_id, status) VALUES ('S6 Admin', 's6-adm@example.test', 'Admin', NULL, 'Active') RETURNING id, role, employee_id, name`,
       )).rows[0];
 
+      const skillId = (await client.query<{ id: string }>(`INSERT INTO skills (code, name) VALUES ('S6-SK', 'Turn Skill') RETURNING id`)).rows[0].id;
       const mgId = (await client.query<{ id: string }>(`INSERT INTO machine_groups (code, name, division_id) VALUES ('S6-MG', 'Turn', $1) RETURNING id`, [divId])).rows[0].id;
       const machId = (await client.query<{ id: string }>(`INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, hourly_cost_paise, status) VALUES ('S6-M1', 'Lathe S6', $1, $2, $3, 120000, 'Available') RETURNING id`, [mgId, deptId, calId])).rows[0].id;
+      const mach2Id = (await client.query<{ id: string }>(`INSERT INTO machines (code, name, machine_group_id, department_id, calendar_id, hourly_cost_paise, status) VALUES ('S6-M2', 'Lathe S6-2', $1, $2, $3, 120000, 'Available') RETURNING id`, [mgId, deptId, calId])).rows[0].id;
       const custId = (await client.query<{ id: string }>(`INSERT INTO customers (code, name, priority_class) VALUES ('S6-CU', 'S6 Customer', 'A') RETURNING id`)).rows[0].id;
       const fgId = (await client.query<{ id: string }>(`INSERT INTO items (code, name, item_type, uom, division_id) VALUES ('S6-FG', 'S6 Product', 'FG', 'nos', $1) RETURNING id`, [divId])).rows[0].id;
       const rmId = (await client.query<{ id: string }>(`INSERT INTO items (code, name, item_type, uom, std_cost_paise) VALUES ('S6-RM', 'S6 Steel', 'RM', 'kg', 10000) RETURNING id`)).rows[0].id;
@@ -618,13 +620,13 @@ describe('Stage 6 — DB Integration (T13–T16, T39, T45, Daily Capital & PDF/D
       );
       await client.query(
         `INSERT INTO operation_schedules (operation_id, scenario_id, machine_id, planned_start, planned_end)
-         VALUES ($1, $3, $4, now(), now() + interval '2 hours'), ($2, $3, $4, now() + interval '1 hour', now() + interval '2 hours')`,
-        [op1Id, op2Id, scenId, machId],
+         VALUES ($1, $3, $4, now(), now() + interval '2 hours'), ($2, $3, $5, now() + interval '1 hour', now() + interval '2 hours')`,
+        [op1Id, op2Id, scenId, machId, mach2Id],
       );
       await client.query(
-        `INSERT INTO assignments (operation_id, scenario_id, employee_id, role, created_by, updated_by)
-         VALUES ($1, $3, $4, 'Operator', $5, $5), ($2, $3, $4, 'Operator', $5, $5)`,
-        [op1Id, op2Id, scenId, empId, adminUser.id],
+        `INSERT INTO assignments (operation_id, scenario_id, skill_id, employee_id, role, created_by, updated_by)
+         VALUES ($1, $3, $4, $5, 'Operator', $6, $6), ($2, $3, $4, $5, 'Operator', $6, $6)`,
+        [op1Id, op2Id, scenId, skillId, empId, adminUser.id],
       );
 
       // Material requirement short -> T13 must block start with 'Waiting for material'
