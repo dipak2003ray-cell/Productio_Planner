@@ -39,7 +39,11 @@ import { scanWorkbookForMacros } from '../src/server/import/importer.js';
 import { ALERT_MESSAGES, ALERT_NOTIFIED_ROLES } from '../src/shared/stage5.js';
 import { withTestDatabase, closeTestDatabasePool } from './helpers/cleanTestDb.js';
 import { withTransaction } from '../src/server/db/pool.js';
-import { recalculateLiveSchedule, validateAndMoveOperationTx } from '../src/server/planning/service.js';
+import {
+  recalculateLiveSchedule,
+  validateAndMoveOperationTx,
+  executeAutoPlanComputation,
+} from '../src/server/planning/service.js';
 import { toIstDateOnly } from '../src/shared/orders.js';
 
 const EXPECTED_SECTION_18_ROLES: Record<string, string[]> = {
@@ -365,28 +369,29 @@ if (hasTestDb || requireDb) {
         const scenId = (await query<{ id: string }>(
           `SELECT id FROM scenarios WHERE is_live = true AND is_active = true LIMIT 1`,
         )).rows[0].id;
+        const testNow = new Date('2026-06-15T10:00:00+05:30');
         const ordId = (await query<{ id: string }>(
           `INSERT INTO orders (order_no, customer_id, order_date, division_id, priority, status, order_type)
-           VALUES ($1, $2, CURRENT_DATE, $3, 'Normal', 'Released', 'Regular') RETURNING id`,
+           VALUES ($1, $2, '2026-06-15'::date, $3, 'Normal', 'Released', 'Regular') RETURNING id`,
           [`ORD-2026-9901`, custId, divId],
         )).rows[0].id;
         const olId = (await query<{ id: string }>(
           `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date)
-           VALUES ($1, 1, $2, 100, 'nos', CURRENT_DATE + 10) RETURNING id`,
+           VALUES ($1, 1, $2, 100, 'nos', '2026-06-25'::date) RETURNING id`,
           [ordId, itemId],
         )).rows[0].id;
         const jobId = (await query<{ id: string }>(
           `INSERT INTO jobs (job_no, order_line_id, qty, due_date, status)
-           VALUES ($1, $2, 100, CURRENT_DATE + 10, 'Completed') RETURNING id`,
+           VALUES ($1, $2, 100, '2026-06-25'::date, 'Completed') RETURNING id`,
           [`JOB-${tag}`, olId],
         )).rows[0].id;
         const batchId = (await query<{ id: string }>(
           `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status)
-           VALUES ($1, 1, $2, 100, CURRENT_DATE + 10, 'Completed') RETURNING id`,
+           VALUES ($1, 1, $2, 100, '2026-06-25'::date, 'Completed') RETURNING id`,
           [jobId, `B-${tag}`],
         )).rows[0].id;
 
-        const now = new Date();
+        const now = testNow;
         // 6 completed ops for STEP-A (actual 125 vs planned 100 -> median 1.25 -> suggested 0.80)
         // 5 completed ops for STEP-B (actual 110 vs planned 100 -> median 1.10 -> suggested 0.91)
         const stepDefs = [
@@ -478,7 +483,7 @@ if (hasTestDb || requireDb) {
           // Insert a real open purchase request to verify Ask queries purchase_requests.need_by cleanly
           await query(
             `INSERT INTO purchase_requests (request_no, item_id, qty, need_by, status)
-             VALUES ($1, $2, 25, CURRENT_DATE + 5, 'Open')`,
+             VALUES ($1, $2, 25, '2026-06-20'::date, 'Open')`,
             [`PR-${tag}`, itemId],
           );
 
@@ -560,18 +565,21 @@ if (hasTestDb || requireDb) {
 
     it('benchmarks D11 scale (60 users, 40 machines, 300 employees, 5,000 items, 500 jobs, 5,000 operations)', async () => {
       await withTestDatabase(async () => {
-        const workDay = toIstDateOnly(new Date());
+        // Fixed Monday clock so the benchmark produces identical results on any calendar day.
+        const workDay = '2026-06-15';
+        const benchDueDay = '2026-07-05';
+        const benchNow = new Date(`${workDay}T08:00:00+05:30`);
 
         const divId = (await query<{ id: string }>(`INSERT INTO divisions (code, name) VALUES ('D11-DIV', 'Main') RETURNING id`)).rows[0].id;
         const deptId = (await query<{ id: string }>(`INSERT INTO departments (code, name) VALUES ('D11-DPT', 'Prod') RETURNING id`)).rows[0].id;
         const calId = (await query<{ id: string }>(
           `INSERT INTO shift_calendars (code, name) VALUES ('D11-CAL', 'D11 Shift Calendar') RETURNING id`,
         )).rows[0].id;
-        // Real shift rows Mon-Sat (weekdays 1..6) 08:00-16:00 per 001_initial_schema.sql
+        // Real shift rows Mon-Sat (ISO weekday 0..5 per engine/calendar.ts & CalendarsPage.tsx) 08:00-16:00
         await query(
           `INSERT INTO shifts (calendar_id, shift_code, weekday, start_time, end_time)
            SELECT $1, 'A', w, '08:00'::time, '16:00'::time
-             FROM generate_series(1, 6) AS w`,
+             FROM generate_series(0, 5) AS w`,
           [calId],
         );
         const custId = (await query<{ id: string }>(`INSERT INTO customers (code, name, priority_class) VALUES ('D11-C1', 'Cust 1', 'A') RETURNING id`)).rows[0].id;
@@ -620,42 +628,42 @@ if (hasTestDb || requireDb) {
         // 100 orders x 5 lines = 500 jobs, 500 batches, 5,000 open scheduled ops (125 non-overlapping slots per machine)
         const ordRes = await query<{ id: string; order_no: string }>(
           `INSERT INTO orders (order_no, customer_id, order_date, division_id, priority, status, order_type)
-           SELECT 'ORD-2026-' || LPAD((1000 + g)::text, 4, '0'), $1, CURRENT_DATE, $2, 'Normal', 'Released', 'Regular'
+           SELECT 'ORD-2026-' || LPAD((1000 + g)::text, 4, '0'), $1, $3::date, $2, 'Normal', 'Released', 'Regular'
              FROM generate_series(1, 100) AS g
            RETURNING id, order_no`,
-          [custId, divId],
+          [custId, divId, workDay],
         );
         const ordIds = ordRes.rows.map((r) => r.id);
 
         const olRes = await query<{ id: string }>(
           `INSERT INTO order_lines (order_id, line_no, item_id, qty, uom, due_date)
-           SELECT ($1::uuid[])[((g - 1) / 5) + 1], ((g - 1) % 5) + 1, ($2::uuid[])[g], 100, 'nos', CURRENT_DATE + 20
+           SELECT ($1::uuid[])[((g - 1) / 5) + 1], ((g - 1) % 5) + 1, ($2::uuid[])[g], 100, 'nos', $3::date
              FROM generate_series(1, 500) AS g
            RETURNING id`,
-          [ordIds, fgItemIds],
+          [ordIds, fgItemIds, benchDueDay],
         );
         const olIds = olRes.rows.map((r) => r.id);
 
         const jobRes = await query<{ id: string }>(
           `INSERT INTO jobs (job_no, order_line_id, qty, due_date, status)
-           SELECT 'D11-JOB-' || LPAD(g::text, 4, '0'), ($1::uuid[])[g], 100, CURRENT_DATE + 20, 'Released'
+           SELECT 'D11-JOB-' || LPAD(g::text, 4, '0'), ($1::uuid[])[g], 100, $2::date, 'Released'
              FROM generate_series(1, 500) AS g
            RETURNING id`,
-          [olIds],
+          [olIds, benchDueDay],
         );
         const jobIds = jobRes.rows.map((r) => r.id);
 
         const batchRes = await query<{ id: string }>(
           `INSERT INTO batches (job_id, batch_no, batch_code, qty, due_date, status)
-           SELECT ($1::uuid[])[g], 1, 'D11-B-' || LPAD(g::text, 4, '0'), 100, CURRENT_DATE + 20, 'Released'
+           SELECT ($1::uuid[])[g], 1, 'D11-B-' || LPAD(g::text, 4, '0'), 100, $2::date, 'Released'
              FROM generate_series(1, 500) AS g
            RETURNING id`,
-          [jobIds],
+          [jobIds, benchDueDay],
         );
         const batchIds = batchRes.rows.map((r) => r.id);
 
         // Create 5,000 ops (10 ops per batch) spread sequentially across 40 machines (no overlaps)
-        const baseStartMs = new Date(`${workDay}T08:00:00+05:30`).getTime();
+        const baseStartMs = benchNow.getTime();
         const opRes = await query<{ id: string; idx: number }>(
           `WITH inserted AS (
              INSERT INTO operations (batch_id, step_code, routing_seq, name, machine_group_id, planned_minutes, input_qty, status)
@@ -712,26 +720,85 @@ if (hasTestDb || requireDb) {
             return performance.now() - t0;
           };
 
+          const ordersListMs = await timeFetch(`/api/orders`);
+          const dashboardMs = await timeFetch(`/api/dashboard?period=30d`);
           const mViewMs = await timeFetch(`/api/machines/D11-M01/view?from=${workDay}&days=14`);
           const oViewMs = await timeFetch(`/api/orders/${ordRes.rows[0].order_no}/view`);
           const boardMs = await timeFetch(`/api/schedule?from=${workDay}&days=28`);
 
-          const lastOpRow = (await query<{ id: string; updated_at: Date; machine_id: string }>(
-            `SELECT op.id, op.updated_at, os.machine_id
+          const lastOpRow = (await query<{ id: string; updated_at: Date; machine_id: string; planned_end: Date; planned_minutes: number }>(
+            `SELECT op.id, op.updated_at, os.machine_id, os.planned_end, op.planned_minutes
                FROM operation_schedules os
                JOIN operations op ON op.id = os.operation_id
               WHERE os.scenario_id = $1 AND os.is_active = true AND op.is_active = true
-              ORDER BY os.planned_start DESC
+              ORDER BY os.planned_end DESC
               LIMIT 1`,
             [scenId],
           )).rows[0];
           const lastOpId = lastOpRow.id;
-          // Pick a guaranteed Mon-Sat 09:00 IST working slot strictly after all 125 hourly slots (~5.2 days)
-          const moveDate = new Date(baseStartMs + 10 * 24 * 3600_000 + 3600_000);
-          if (new Date(moveDate.getTime() + 330 * 60_000).getUTCDay() === 0) {
-            moveDate.setTime(moveDate.getTime() + 24 * 3600_000);
+
+          // Compute the target move start directly from this machine's active shift calendar in Postgres
+          // (ISO weekday 0=Mon..6=Sun, strictly inside a shift, after lastOpRow.planned_end & frozen window).
+          const calShifts = (await query<{ weekday: number; start_time: string; end_time: string }>(
+            `SELECT s.weekday, s.start_time::text, s.end_time::text
+               FROM shifts s
+               JOIN machines m ON m.calendar_id = s.calendar_id
+              WHERE m.id = $1 AND s.is_active = true
+              ORDER BY s.weekday ASC, s.start_time ASC`,
+            [lastOpRow.machine_id],
+          )).rows;
+          assert.ok(calShifts.length > 0, 'Target machine calendar must have active shifts');
+
+          const durationMs = Math.max(1, Number(lastOpRow.planned_minutes || 45)) * 60_000;
+          const minStartMs = Math.max(
+            lastOpRow.planned_end.getTime() + 60 * 60_000,
+            benchNow.getTime() + 26 * 3_600_000,
+          );
+          const parseHm = (t: string): [number, number] => {
+            const [hh, mm] = t.slice(0, 5).split(':').map(Number);
+            return [hh, mm];
+          };
+          let moveDate: Date | null = null;
+          const searchStartDay = toIstDateOnly(new Date(minStartMs));
+          const searchStartDayMs = Date.parse(`${searchStartDay}T00:00:00+05:30`);
+          for (let d = 0; d < 30 && !moveDate; d++) {
+            const dayMs = searchStartDayMs + d * 86_400_000;
+            const dayStr = toIstDateOnly(new Date(dayMs));
+            const isoWd = (new Date(`${dayStr}T00:00:00Z`).getUTCDay() + 6) % 7; // 0=Mon..6=Sun
+            for (const sh of calShifts) {
+              if (Number(sh.weekday) !== isoWd) continue;
+              const [shH, shM] = parseHm(sh.start_time);
+              const [ehH, ehM] = parseHm(sh.end_time);
+              const shiftStartMs = dayMs + (shH * 60 + shM) * 60_000;
+              let shiftEndMs = dayMs + (ehH * 60 + ehM) * 60_000;
+              if (shiftEndMs <= shiftStartMs) shiftEndMs += 86_400_000;
+              const snappedMinMs = Math.ceil(minStartMs / (15 * 60_000)) * (15 * 60_000);
+              const candidateMs = Math.max(shiftStartMs + 30 * 60_000, snappedMinMs);
+              if (candidateMs >= shiftStartMs && candidateMs + durationMs <= shiftEndMs) {
+                moveDate = new Date(candidateMs);
+                break;
+              }
+            }
           }
+          assert.ok(moveDate, 'Could not find a valid shift slot on target machine calendar');
           const moveStart = moveDate.toISOString();
+
+          const tDry0 = performance.now();
+          await withTransaction((client) =>
+            validateAndMoveOperationTx(client, {
+              operationId: lastOpId,
+              scenarioId: scenId,
+              machineId: lastOpRow.machine_id,
+              plannedStartIso: moveStart,
+              expectedUpdatedAt: lastOpRow.updated_at.toISOString(),
+              userId: adminId,
+              userRole: 'Admin',
+              now: benchNow,
+              dryRun: true,
+            }),
+          );
+          const moveValidateMs = performance.now() - tDry0;
+
           const tMove0 = performance.now();
           await withTransaction((client) =>
             validateAndMoveOperationTx(client, {
@@ -742,6 +809,7 @@ if (hasTestDb || requireDb) {
               expectedUpdatedAt: lastOpRow.updated_at.toISOString(),
               userId: adminId,
               userRole: 'Admin',
+              now: benchNow,
             }),
           );
           const moveMs = performance.now() - tMove0;
@@ -750,20 +818,36 @@ if (hasTestDb || requireDb) {
           await recalculateLiveSchedule(scenId, 'move', { query });
           const r17Ms = performance.now() - tR17;
 
+          const tAuto0 = performance.now();
+          await executeAutoPlanComputation(scenId, { scope: 'all', now: benchNow }, adminId);
+          const autoPlanMs = performance.now() - tAuto0;
+
           console.log(JSON.stringify({
             benchmark: 'D11',
-            machine_view_ms: Math.round(mViewMs),
-            order_view_ms: Math.round(oViewMs),
-            schedule_board_4w_40m_ms: Math.round(boardMs),
-            schedule_move_ms: Math.round(moveMs),
-            r17_recalc_ms: Math.round(r17Ms),
+            base_now_ist: benchNow.toISOString(),
+            move_start_iso: moveStart,
+            results: [
+              { action: 'Orders list load (GET /api/orders)', ms: Math.round(ordersListMs), target_ms: 2000, ref: 'D11' },
+              { action: 'Dashboard load (GET /api/dashboard?period=30d)', ms: Math.round(dashboardMs), target_ms: 2000, ref: 'D11' },
+              { action: 'Machine View (GET /api/machines/D11-M01/view)', ms: Math.round(mViewMs), target_ms: 1500, ref: '17.4' },
+              { action: 'Order View (GET /api/orders/:orderNo/view)', ms: Math.round(oViewMs), target_ms: 1500, ref: '17.4' },
+              { action: 'Schedule Board / Gantt 4w x 40m (GET /api/schedule)', ms: Math.round(boardMs), target_ms: 1500, ref: '17.4' },
+              { action: 'Drag move validator (dryRun)', ms: Math.round(moveValidateMs), target_ms: 200, ref: '31.8' },
+              { action: 'Drag move validate + save', ms: Math.round(moveMs), target_ms: 500, ref: '17.4' },
+              { action: 'R17 live recalculation', ms: Math.round(r17Ms), target_ms: 5000, ref: '17.4 / 31.8' },
+              { action: 'Auto-plan (heuristic + local search)', ms: Math.round(autoPlanMs), target_ms: 10000, ref: '31.8' },
+            ],
           }));
 
+          assert.ok(ordersListMs < 2000, `Orders list too slow: ${ordersListMs.toFixed(1)} ms (target < 2000 ms)`);
+          assert.ok(dashboardMs < 2000, `Dashboard too slow: ${dashboardMs.toFixed(1)} ms (target < 2000 ms)`);
           assert.ok(mViewMs < 1500, `Machine View too slow: ${mViewMs.toFixed(1)} ms (target < 1500 ms)`);
           assert.ok(oViewMs < 1500, `Order View too slow: ${oViewMs.toFixed(1)} ms (target < 1500 ms)`);
           assert.ok(boardMs < 1500, `Schedule Board (4w x 40m) too slow: ${boardMs.toFixed(1)} ms (target < 1500 ms)`);
+          assert.ok(moveValidateMs <= 200, `Drag move validator too slow: ${moveValidateMs.toFixed(1)} ms (target <= 200 ms)`);
           assert.ok(moveMs < 500, `Schedule move too slow: ${moveMs.toFixed(1)} ms (target < 500 ms)`);
           assert.ok(r17Ms < 5000, `R17 recalc too slow: ${r17Ms.toFixed(1)} ms (target < 5000 ms)`);
+          assert.ok(autoPlanMs <= 10000, `Auto-plan too slow: ${autoPlanMs.toFixed(1)} ms (target <= 10000 ms)`);
         } finally {
           await new Promise<void>((r) => server.close(() => r()));
         }

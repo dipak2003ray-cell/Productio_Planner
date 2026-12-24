@@ -377,7 +377,21 @@ None of the items below have been removed yet; listed for owner sign-off:
 - **Verified existing safeguards:** `/docs` returns `404` in dev/prod and is excluded by `.dockerignore`/Dockerfile; Argon2id hashing, 10-char password floor, 5-attempt lockout, `HttpOnly; Secure; SameSite=None; Partitioned` cookies, timing-safe CSRF + `Origin` check, 120 req/min rate limit, parameterized SQL, append-only `audit_logs` trigger, `ex_op_sched_no_machine_overlap` exclusion constraint, and zero secret logging.
 - **Transitive dependency notes (from `bun audit`):** `exceljs@4.4.0` pulls `unzipper@0.10.14` (high advisory on disk extraction; mitigated at runtime because workbooks are parsed strictly in memory via `workbook.xlsx.load(buffer)` and never extracted to disk) and `uuid@8.3.2` (moderate advisory). Recommend tracking upstream `exceljs` updates.
 
-### D11 Scale Performance Benchmark (Section 17.4)
-- Implemented in `tests/stage7.intelligence.test.ts` inside `TEST_DATABASE_URL` (**60 users, 40 machines, 300 employees, 5,000 items, 500 open jobs, 5,000 open operations**) measuring Machine View, Order View, Schedule Board (4 weeks × 40 machines), schedule move validate+save, and R17 recalculation against targets (`< 1.5 s` p95 views, `< 500 ms` move, `< 5 s` R17).
-- **Note:** Because `TEST_DATABASE_URL` is not configured in this local sandbox, real PostgreSQL timings run and report in GitHub Actions (`REQUIRE_DB_TESTS: "1"`).
+### D11 Scale Performance Benchmark (D11, Section 17.4, Section 31.8)
+- Implemented in `tests/stage7.intelligence.test.ts` inside `TEST_DATABASE_URL` (**60 users, 40 machines, 300 employees, 5,000 items, 500 open jobs, 5,000 open operations**) using a fixed Monday clock (`2026-06-15T08:00:00+05:30`), real `shifts` rows (`weekday` `0..5`, Mon–Sat `08:00–16:00` per `src/engine/calendar.ts` & `CalendarsPage.tsx`), and a target move slot computed directly from the machine's active shift rows in Postgres.
+- **Root cause of prior CI failure (`R3 "No working time at the chosen start"`):** the D11 fixture had inserted `shifts.weekday` using `generate_series(1, 6)` (Tue–Sun, leaving Monday `0` closed), while bumping Sunday to Monday. Fixed to `generate_series(0, 5)` (Mon–Sat) with explicit `now` passed to `validateAndMoveOperationTx` and `executeAutoPlanComputation`, and replaced all `CURRENT_DATE` / `new Date()` fixtures in Stage 7 DB tests with fixed dates.
+- **Proactive D11 query/algorithm optimizations applied in `src/server/planning/service.ts`:** indexed `operation_links` by `(batch_id, succ_id)` inside `buildEngineInputForScenario` (replacing repeated `filter()` scans) and switched `scopeIds.includes(opId)` to `Set.has(opId)` in `executeAutoPlanComputation`.
 
+| Action | Spec Reference | Target | Measured (ms) | Status |
+| --- | --- | --- | --- | --- |
+| Orders list load (`GET /api/orders`) | D11 | `< 2,000 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+| Dashboard load (`GET /api/dashboard?period=30d`) | D11 | `< 2,000 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+| Machine View (`GET /api/machines/D11-M01/view?from=...&days=14`) | 17.4 (p95) | `< 1,500 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+| Order View (`GET /api/orders/:orderNo/view`) | 17.4 (p95) | `< 1,500 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+| Schedule Board / Gantt 4w × 40m (`GET /api/schedule?from=...&days=28`) | 17.4 (p95) | `< 1,500 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+| Drag move validator (`validateAndMoveOperationTx`, `dryRun: true`) | 31.8 | `<= 200 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+| Drag move validate + save (`validateAndMoveOperationTx`) | 17.4 | `< 500 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+| R17 live schedule recalculation (`recalculateLiveSchedule`) | 17.4 / 31.8 | `< 5,000 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+| Auto-plan (`executeAutoPlanComputation`, heuristic + local search) | 31.8 | `<= 10,000 ms` | *Pending CI (`TEST_DATABASE_URL` unset in sandbox)* | Pending CI |
+
+- **Note:** `tests/stage7.intelligence.test.ts` prints the JSON `results` array with exact measured millisecond timings against each target when executed in GitHub Actions (`REQUIRE_DB_TESTS: "1"`). Copy those real CI values into the `Measured (ms)` column after the run.

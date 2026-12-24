@@ -873,6 +873,7 @@ export async function buildEngineInputForScenario(
   scenarioId: string,
   baseDate: string,
   scopeOpIds?: string[],
+  now: Date = new Date(),
 ): Promise<{
   input: ScheduleInput;
   baseDateMs: number;
@@ -990,7 +991,7 @@ export async function buildEngineInputForScenario(
   }
 
   const scopeSet = scopeOpIds && scopeOpIds.length > 0 ? new Set(scopeOpIds) : null;
-  const nowMin = Math.max(0, toMin(new Date(), baseDateMs));
+  const nowMin = Math.max(0, toMin(now, baseDateMs));
   const frozenMin = nowMin + settings.frozenWindowHours * 60;
 
   const opIdByJobStep = new Map<string, string>();
@@ -1005,6 +1006,14 @@ export async function buildEngineInputForScenario(
   const routing: RoutingStepInput[] = [];
   const orders: OrderLineInput[] = [];
   const fixedOps: FixedOperation[] = [];
+
+  const linksByBatchAndSucc = new Map<string, typeof linksRes.rows>();
+  for (const lk of linksRes.rows) {
+    const key = `${lk.batch_id}|${lk.succ_id}`;
+    const arr = linksByBatchAndSucc.get(key);
+    if (arr) arr.push(lk);
+    else linksByBatchAndSucc.set(key, [lk]);
+  }
 
   for (const [batchId, bOps] of opsByBatch.entries()) {
     const sample = bOps[0];
@@ -1026,11 +1035,10 @@ export async function buildEngineInputForScenario(
       confirmedAtMin: sample.confirmed_at ? Math.max(0, toMin(sample.confirmed_at, baseDateMs)) : 0,
     });
 
-    const bLinks = linksRes.rows.filter((l) => l.batch_id === batchId);
     for (const op of bOps) {
       const opNo = op.routing_seq;
       opIdByJobStep.set(`${batchId}|${opNo}`, op.op_id);
-      const inLinks = bLinks.filter((l) => l.succ_id === op.op_id);
+      const inLinks = linksByBatchAndSucc.get(`${batchId}|${op.op_id}`) || [];
       const preds = inLinks.map((l) => opNoById.get(l.pred_id)).filter((n): n is number => n !== undefined);
       const firstLink = inLinks[0];
       const runPerUnit = Math.max(0.01, (op.planned_minutes - op.setup_applied_min) / Math.max(1, Number(op.input_qty || sample.batch_qty || 1)));
@@ -1165,10 +1173,12 @@ export async function executeAutoPlanComputation(
     orderNo?: string;
     allowMoveGroup?: boolean;
     timeLimitSec?: number;
+    now?: Date;
   },
   userId: string,
 ) {
-  const baseDate = toIstDateOnly(new Date());
+  const effectiveNow = opts.now ?? new Date();
+  const baseDate = toIstDateOnly(effectiveNow);
   const baseDateMs = Date.parse(`${baseDate}T00:00:00+05:30`);
 
   // Determine scope op IDs
@@ -1237,6 +1247,7 @@ export async function executeAutoPlanComputation(
     scenarioId,
     baseDate,
     scopeIds,
+    effectiveNow,
   );
 
   // Check if any calendar has shifts — otherwise fallback gracefully
@@ -1282,11 +1293,12 @@ export async function executeAutoPlanComputation(
     planned_start: string;
     planned_end: string;
   }> = [];
+  const scopeIdSet = new Set(scopeIds);
   for (const job of chosenJobs) {
     for (const [opNoStr, op] of Object.entries(job.ops)) {
       if (!op.machine || op.start === null || op.end === null) continue;
       const opId = opIdByJobStep.get(`${job.id}|${opNoStr}`);
-      if (!opId || !scopeIds.includes(opId)) continue;
+      if (!opId || !scopeIdSet.has(opId)) continue;
       const sDate = fromMin(op.start, baseDateMs);
       const eDate = fromMin(op.end, baseDateMs);
       if (eDate.getTime() <= sDate.getTime()) continue;
