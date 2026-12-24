@@ -795,7 +795,7 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
        RETURNING id`,
       [JSON.stringify({ scenarioId: liveScenId, userId: adminC.userId }), adminC.userId],
     )).rows[0].id;
-    const recovered = await recoverStuckJobs(10);
+    const recovered = await recoverStuckJobs(10, { silent: true });
     assert.ok(recovered >= 1, 'Expected stale running job to be recovered');
     const staleRow = (await query<{ status: string; error_message: string | null }>(`SELECT status, error_message FROM jobs_queue WHERE id = $1`, [staleJob])).rows[0];
     assert.equal(staleRow.status, 'failed');
@@ -934,13 +934,29 @@ describe('Stages 1–5 — Full API Smoke & End-to-End DB Test (requires TEST_DA
       '/api/metrics/materials?period=30d',
       '/api/metrics/constraint?period=30d',
       '/api/metrics/lead-time/export.pdf?period=30d',
+    ]) {
+      const mRes = await checkRoute(financeUser, 'GET', mPath);
+      assert.equal(mRes.status, 200, `${mPath} failed: ${mRes.text}`);
+    }
+
+    // Section 16.1: Day plan and Shift plan are hidden (-) for Finance (403) and accessible for Planner (E), Mgmt (V), Store (V).
+    const plannerUser = await createTempUserSession('Planner', `PL_${tag}`);
+    const mgmtUser = await createTempUserSession('Mgmt', `MG_${tag}`);
+    const planExportPaths = [
       `/api/schedule/day-plan?from=${workDay}&days=3&format=csv`,
       `/api/schedule/day-plan?from=${workDay}&days=3&format=pdf`,
       `/api/schedule/shift-plan?date=${workDay}&shift_code=A&format=csv`,
       `/api/schedule/shift-plan?date=${workDay}&shift_code=A&format=pdf`,
-    ]) {
-      const mRes = await checkRoute(financeUser, 'GET', mPath);
-      assert.equal(mRes.status, 200, `${mPath} failed: ${mRes.text}`);
+    ];
+    for (const pPath of planExportPaths) {
+      const finPlan = await req('GET', pPath, financeUser);
+      assert.equal(finPlan.status, 403, `Finance must be denied (403) on ${pPath} per Section 16.1, got ${finPlan.status}`);
+      const plPlan = await checkRoute(plannerUser, 'GET', pPath);
+      assert.equal(plPlan.status, 200, `Planner must access ${pPath} per Section 16.1: ${plPlan.text}`);
+      const mgPlan = await checkRoute(mgmtUser, 'GET', pPath);
+      assert.equal(mgPlan.status, 200, `Mgmt must access ${pPath} per Section 16.1: ${mgPlan.text}`);
+      const stPlan = await checkRoute(storeUser, 'GET', pPath);
+      assert.equal(stPlan.status, 200, `Store must access ${pPath} per Section 16.1: ${stPlan.text}`);
     }
     const emailShift = await checkRoute(adminC, 'POST', '/api/schedule/shift-plan/email', { date: workDay, shift_code: 'A' });
     assert.equal(emailShift.status, 200);

@@ -1321,17 +1321,15 @@ export async function createDespatchTx(
     throw new HttpError(422, 'order_transition', `Cannot record despatch for an order in ${order.status} status.`);
   }
 
-  const year = Number(body.despatch_date.slice(0, 4)) || new Date().getUTCFullYear();
-  const despatchNo = await generateDespatchNoTx(client, year);
-
-  const insDesp = await client.query<{ id: string; version: number }>(
-    `INSERT INTO despatches (order_id, despatch_no, despatch_date, vehicle_no, note, version, created_by, updated_by)
-     VALUES ($1, $2, $3::date, $4, $5, 1, $6, $6)
-     RETURNING id, version`,
-    [order.id, despatchNo, body.despatch_date, body.vehicle_no?.trim() || null, body.note?.trim() || null, userId],
-  );
-  const despatchId = insDesp.rows[0].id;
-  const lineDtos: DespatchRecordDto['lines'] = [];
+  const resolvedLines: Array<{
+    batch_id: string;
+    batch_code: string;
+    order_line_id: string;
+    item_code: string;
+    item_name: string;
+    uom: string;
+    qty: number;
+  }> = [];
 
   for (const reqLine of positiveLines) {
     const bRes = await client.query<{
@@ -1365,22 +1363,45 @@ export async function createDespatchTx(
     if (Number(reqLine.qty) > ready + 1e-6) {
       throw new HttpError(422, 'despatch_over', `This despatch cannot be more than ${ready}.`);
     }
-
-    const insLine = await client.query<{ id: string }>(
-      `INSERT INTO despatch_lines (despatch_id, order_line_id, batch_id, qty, created_by, updated_by)
-       VALUES ($1, $2, $3, $4, $5, $5)
-       RETURNING id`,
-      [despatchId, b.order_line_id, b.batch_id, reqLine.qty, userId],
-    );
-    lineDtos.push({
-      id: insLine.rows[0].id,
-      order_line_id: b.order_line_id,
+    resolvedLines.push({
       batch_id: b.batch_id,
       batch_code: b.batch_code,
+      order_line_id: b.order_line_id,
       item_code: b.item_code,
       item_name: b.item_name,
       uom: b.uom,
       qty: Number(reqLine.qty),
+    });
+  }
+
+  const year = Number(body.despatch_date.slice(0, 4)) || new Date().getUTCFullYear();
+  const despatchNo = await generateDespatchNoTx(client, year);
+
+  const insDesp = await client.query<{ id: string; version: number }>(
+    `INSERT INTO despatches (order_id, despatch_no, despatch_date, vehicle_no, note, version, created_by, updated_by)
+     VALUES ($1, $2, $3::date, $4, $5, 1, $6, $6)
+     RETURNING id, version`,
+    [order.id, despatchNo, body.despatch_date, body.vehicle_no?.trim() || null, body.note?.trim() || null, userId],
+  );
+  const despatchId = insDesp.rows[0].id;
+  const lineDtos: DespatchRecordDto['lines'] = [];
+
+  for (const rl of resolvedLines) {
+    const insLine = await client.query<{ id: string }>(
+      `INSERT INTO despatch_lines (despatch_id, order_line_id, batch_id, qty, created_by, updated_by)
+       VALUES ($1, $2, $3, $4, $5, $5)
+       RETURNING id`,
+      [despatchId, rl.order_line_id, rl.batch_id, rl.qty, userId],
+    );
+    lineDtos.push({
+      id: insLine.rows[0].id,
+      order_line_id: rl.order_line_id,
+      batch_id: rl.batch_id,
+      batch_code: rl.batch_code,
+      item_code: rl.item_code,
+      item_name: rl.item_name,
+      uom: rl.uom,
+      qty: rl.qty,
     });
   }
 

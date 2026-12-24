@@ -30,13 +30,16 @@ export function formatReadableJobError(err: unknown, jobType?: PlanningJobType):
  * `job_stuck_timeout_minutes` (default 10) as failed so stopped/restarted servers
  * never leave scenarios permanently blocked.
  */
-export async function recoverStuckJobs(timeoutMinutesOverride?: number): Promise<number> {
+export async function recoverStuckJobs(
+  timeoutMinutesOverride?: number,
+  options?: { silent?: boolean },
+): Promise<number> {
   const rawMinutes = timeoutMinutesOverride !== undefined
     ? timeoutMinutesOverride
     : await getNumberSetting({ query }, 'job_stuck_timeout_minutes', DEFAULT_STUCK_JOB_TIMEOUT_MINUTES);
   const timeoutMinutes = Math.max(1, Math.floor(Number.isFinite(rawMinutes) ? rawMinutes : DEFAULT_STUCK_JOB_TIMEOUT_MINUTES));
 
-  const res = await query<{ id: string }>(
+  const res = await query<{ id: string; job_type: string }>(
     `UPDATE jobs_queue
         SET status = 'failed',
             error_message = $2,
@@ -45,15 +48,22 @@ export async function recoverStuckJobs(timeoutMinutesOverride?: number): Promise
       WHERE status = 'running'
         AND is_active = true
         AND updated_at < now() - ($1::int * interval '1 minute')
-      RETURNING id`,
+      RETURNING id, job_type`,
     [
       timeoutMinutes,
       `Job stopped making progress for more than ${timeoutMinutes} minute${timeoutMinutes === 1 ? '' : 's'} and was marked failed. Please run it again.`,
     ],
   );
   const count = res.rowCount ?? res.rows.length;
-  if (count > 0) {
-    console.warn(JSON.stringify({ level: 'warn', msg: `Recovered ${count} stuck planning job(s)`, timeoutMinutes }));
+  if (count > 0 && !options?.silent) {
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        msg: `Recovered ${count} stuck planning job(s)`,
+        timeoutMinutes,
+        jobs: res.rows.map((r) => ({ id: r.id, job_type: r.job_type })),
+      }),
+    );
   }
   return count;
 }

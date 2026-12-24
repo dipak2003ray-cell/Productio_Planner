@@ -754,6 +754,9 @@ describe('Stage 6 — DB Integration (T13–T16, T39, T45, Daily Capital & PDF/D
         despatch_date: todayIso,
         lines: [{ batch_id: batchId, qty: 60 }],
       }, adminUser.id);
+      const d1Seq = Number(d1.despatch_no.split('-')[2]);
+      const d2Seq = Number(d2.despatch_no.split('-')[2]);
+      assert.equal(d2Seq, d1Seq + 1, `Expected sequential despatch number after ${d1.despatch_no}, got ${d2.despatch_no}`);
       const ordFull = (await client.query<{ status: string }>(`SELECT status FROM orders WHERE id = $1`, [ordId])).rows[0];
       assert.equal(ordFull.status, 'Despatched');
 
@@ -767,7 +770,7 @@ describe('Stage 6 — DB Integration (T13–T16, T39, T45, Daily Capital & PDF/D
       assert.ok(capSnap.rows_written >= 1);
       const capRows = await client.query<{ blocked_paise: string }>(`SELECT blocked_paise FROM capital_daily WHERE order_id = $1`, [ordId]);
       assert.ok(capRows.rows.length >= 1);
-    });
+    }, { cleanBefore: true, cleanAfter: true });
   });
 
   it('T16, T39, T45 & Recompute Job: HTTP endpoints enforce exact RBAC (Sales 403 / Finance 200), update receipts, and support unlinked operators', async () => {
