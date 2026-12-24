@@ -54,8 +54,8 @@ export function isAskConfigured(): boolean {
  */
 export function wrapUntrustedData(label: string, payload: unknown): string {
   const safeJson = JSON.stringify(payload)
-    .replace(/<\/UNTRUSTED_DATA>/gi, '<\\/UNTRUSTED_DATA>')
-    .replace(/<UNTRUSTED_DATA/gi, '<\\UNTRUSTED_DATA');
+    .replace(/<\/\s*UNTRUSTED_DATA\s*>/gi, '<\\/UNTRUSTED_DATA>')
+    .replace(/<\s*UNTRUSTED_DATA/gi, '<\\UNTRUSTED_DATA');
   return `<UNTRUSTED_DATA label="${label.replace(/[^a-zA-Z0-9_-]/g, '')}">\n${safeJson}\n</UNTRUSTED_DATA>`;
 }
 
@@ -199,24 +199,46 @@ export async function buildScopedReadOnlyContext(user: AskUserContext): Promise<
   }
 
   if (canView(user.role, 'machine_view')) {
-    const mRes = await query<{
-      code: string;
-      name: string;
-      status: string;
-      speed_factor: string;
-      active_ops: string;
-    }>(
-      `SELECT m.code, m.name, m.status, m.speed_factor::text,
-              COUNT(DISTINCT CASE WHEN s.id IS NOT NULL AND op.id IS NOT NULL THEN os.operation_id END)::text AS active_ops
-         FROM machines m
-         LEFT JOIN operation_schedules os ON os.machine_id = m.id AND os.is_active = true
-         LEFT JOIN scenarios s ON s.id = os.scenario_id AND s.is_live = true AND s.is_active = true
-         LEFT JOIN operations op ON op.id = os.operation_id AND op.is_active = true AND op.status IN ('Scheduled', 'Ready', 'Running', 'Paused')
-        WHERE m.is_active = true
-        GROUP BY m.id, m.code, m.name, m.status, m.speed_factor
-        ORDER BY m.code
-        LIMIT 40`,
-    );
+    const mRes = divScope
+      ? await query<{
+          code: string;
+          name: string;
+          status: string;
+          speed_factor: string;
+          active_ops: string;
+        }>(
+          `SELECT m.code, m.name, m.status, m.speed_factor::text,
+                  COUNT(DISTINCT CASE WHEN s.id IS NOT NULL AND op.id IS NOT NULL THEN os.operation_id END)::text AS active_ops
+             FROM machines m
+             JOIN machine_groups mg ON mg.id = m.machine_group_id
+             LEFT JOIN operation_schedules os ON os.machine_id = m.id AND os.is_active = true
+             LEFT JOIN scenarios s ON s.id = os.scenario_id AND s.is_live = true AND s.is_active = true
+             LEFT JOIN operations op ON op.id = os.operation_id AND op.is_active = true AND op.status IN ('Scheduled', 'Ready', 'Running', 'Paused')
+            WHERE m.is_active = true
+              AND (mg.division_id IS NULL OR mg.division_id = ANY($1::uuid[]))
+            GROUP BY m.id, m.code, m.name, m.status, m.speed_factor
+            ORDER BY m.code
+            LIMIT 40`,
+          [divScope],
+        )
+      : await query<{
+          code: string;
+          name: string;
+          status: string;
+          speed_factor: string;
+          active_ops: string;
+        }>(
+          `SELECT m.code, m.name, m.status, m.speed_factor::text,
+                  COUNT(DISTINCT CASE WHEN s.id IS NOT NULL AND op.id IS NOT NULL THEN os.operation_id END)::text AS active_ops
+             FROM machines m
+             LEFT JOIN operation_schedules os ON os.machine_id = m.id AND os.is_active = true
+             LEFT JOIN scenarios s ON s.id = os.scenario_id AND s.is_live = true AND s.is_active = true
+             LEFT JOIN operations op ON op.id = os.operation_id AND op.is_active = true AND op.status IN ('Scheduled', 'Ready', 'Running', 'Paused')
+            WHERE m.is_active = true
+            GROUP BY m.id, m.code, m.name, m.status, m.speed_factor
+            ORDER BY m.code
+            LIMIT 40`,
+        );
     for (const m of mRes.rows) {
       knownMachines.set(m.code.toUpperCase(), m.code);
     }
@@ -256,22 +278,41 @@ export async function buildScopedReadOnlyContext(user: AskUserContext): Promise<
   }
 
   if (canView(user.role, 'materials')) {
-    const prRes = await query<{
-      request_no: string;
-      status: string;
-      qty: string;
-      needed_by: string;
-      item_code: string;
-      item_name: string;
-    }>(
-      `SELECT pr.request_no, pr.status, pr.qty::text, pr.need_by::text AS needed_by,
-              i.code AS item_code, i.name AS item_name
-         FROM purchase_requests pr
-         JOIN items i ON i.id = pr.item_id
-        WHERE pr.is_active = true AND pr.status IN ('Open', 'Ordered')
-        ORDER BY pr.need_by ASC
-        LIMIT 25`,
-    );
+    const prRes = divScope
+      ? await query<{
+          request_no: string;
+          status: string;
+          qty: string;
+          needed_by: string;
+          item_code: string;
+          item_name: string;
+        }>(
+          `SELECT pr.request_no, pr.status, pr.qty::text, pr.need_by::text AS needed_by,
+                  i.code AS item_code, i.name AS item_name
+             FROM purchase_requests pr
+             JOIN items i ON i.id = pr.item_id
+            WHERE pr.is_active = true AND pr.status IN ('Open', 'Ordered')
+              AND (i.division_id IS NULL OR i.division_id = ANY($1::uuid[]))
+            ORDER BY pr.need_by ASC
+            LIMIT 25`,
+          [divScope],
+        )
+      : await query<{
+          request_no: string;
+          status: string;
+          qty: string;
+          needed_by: string;
+          item_code: string;
+          item_name: string;
+        }>(
+          `SELECT pr.request_no, pr.status, pr.qty::text, pr.need_by::text AS needed_by,
+                  i.code AS item_code, i.name AS item_name
+             FROM purchase_requests pr
+             JOIN items i ON i.id = pr.item_id
+            WHERE pr.is_active = true AND pr.status IN ('Open', 'Ordered')
+            ORDER BY pr.need_by ASC
+            LIMIT 25`,
+        );
     parts.push(wrapUntrustedData('open_purchase_requests', prRes.rows));
   }
 
@@ -463,6 +504,7 @@ export async function askAssistant(
   const allowCapital = canView(user.role, 'capital');
   const blockedCapital = !allowCapital && isCapitalQuestion(trimmed);
 
+  const safeQuestion = redactSecrets(trimmed);
   if (!blockedCapital && !isAskConfigured()) {
     // Still audit the attempted question without faking an AI reply.
     await writeAuditLog({
@@ -471,7 +513,7 @@ export async function askAssistant(
       entityId: user.id,
       action: 'Create',
       after: {
-        question: trimmed,
+        question: safeQuestion,
         role: user.role,
         division_scope: user.division_scope,
         outcome: 'not_configured',
@@ -533,7 +575,7 @@ export async function askAssistant(
       `INSERT INTO ask_messages (conversation_id, user_id, role, content, links_json, created_by, updated_by)
        VALUES ($1, $2, 'user', $3, '[]'::jsonb, $2, $2)
        RETURNING id, created_at`,
-      [conversationId, user.id, trimmed],
+      [conversationId, user.id, safeQuestion],
     );
     const aRes = await client.query<{ id: string; created_at: Date }>(
       `INSERT INTO ask_messages (conversation_id, user_id, role, content, links_json, created_by, updated_by)
@@ -552,7 +594,7 @@ export async function askAssistant(
         entityId: conversationId,
         action: 'Create',
         after: {
-          question: trimmed,
+          question: safeQuestion,
           role: user.role,
           division_scope: user.division_scope,
           blocked_capital: blockedCapital,
@@ -565,7 +607,7 @@ export async function askAssistant(
       user_message: {
         id: uRes.rows[0].id,
         role: 'user' as const,
-        content: trimmed,
+        content: safeQuestion,
         links: [],
         created_at: uRes.rows[0].created_at.toISOString(),
       },

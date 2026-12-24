@@ -15,6 +15,28 @@ docker run -d \
   production-planner:latest
 ```
 
+### Non-Docker Start (Clean Checkout)
+
+```bash
+npm ci
+npm run build
+NODE_ENV=production npm start
+```
+
+`tsx` is included in `dependencies` (locked in `package-lock.json`). `npm start` automatically runs pending migrations from `src/server/db/migrations/` before listening; you can also run `npm run migrate` explicitly ahead of rollout.
+
+Sample `/etc/production-planner/env` (replace placeholders via your secrets manager; never commit real values):
+
+```ini
+NODE_ENV=production
+PORT=3000
+DATABASE_URL=postgres://<user>:<password>@<db-host>:5432/planner_prod?sslmode=require
+ADMIN_EMAIL=admin@example.com
+ADMIN_PASSWORD=<min-10-char-strong-password>
+SCHEDULER_SECRET=<64-hex-chars-from-openssl-rand-hex-32>
+GEMINI_API_KEY=<optional-server-side-key>
+```
+
 On startup, the server:
 1. Applies pending SQL migrations from `src/server/db/migrations/`.
 2. Ensures the initial Admin account exists from `ADMIN_EMAIL` and `ADMIN_PASSWORD`.
@@ -35,13 +57,26 @@ Configure these via your host secrets manager (never commit values to git):
 | `GEMINI_API_KEY` | Optional | Server-side key enabling the Ask assistant panel (Section 15.5). When unset, Ask clearly reports that it is not configured. |
 | `SCHEDULER_SECRET` | Yes (for cron) | High-entropy secret (32+ random bytes) authenticating external cron calls to `/api/internal/jobs/*`. Fails closed (`503`) if unset. |
 | `TEST_DATABASE_URL` | CI only | Separate empty PostgreSQL database for automated tests. Never set this to the production database. |
+| `REQUIRE_DB_TESTS` | CI only | Set to `1` in CI to fail instead of skipping DB integration suites when `TEST_DATABASE_URL` is absent. |
 
 ## 3. Health Checks
 
-Both endpoints check database connectivity and return `200` when healthy or `503` when the database cannot be reached:
+Both endpoints check database connectivity and `jobs_queue` status and return `200` when healthy or `503` when the database cannot be reached:
 
 - `GET /health`
 - `GET /api/health`
+
+Example `200` response:
+
+```json
+{
+  "ok": true,
+  "database": "connected",
+  "queue": "ok",
+  "queue_counts": { "queued": 0, "running": 0 },
+  "message": null
+}
+```
 
 Configure your load balancer / container orchestrator liveness and readiness probes against `GET /api/health`.
 
@@ -74,12 +109,23 @@ The server also runs an in-process fallback loop for single-container deployment
 
 ## 5. Backups, Point-in-Time Recovery & Restore Drill
 
-- **Daily automated backups**: Retain daily PostgreSQL full snapshots for **30 days**.
+- **Daily automated backups (`02:00 IST` / `20:30 UTC` prev day, per Section 19)**: Retain daily PostgreSQL full snapshots for **30 days**.
 - **Point-in-Time Recovery (PITR)**: Enable WAL archiving / managed PITR with at least **7 days** of recovery window.
+
+Example daily backup cron entry (`20:30 UTC` = `02:00 IST`):
+
+```bash
+30 20 * * * pg_dump --format=custom --no-owner --no-privileges "$DATABASE_URL" > /backups/planner_$(date -u +\%Y\%m\%d).dump
+```
+
 - **Quarterly restore test**:
-  1. Provision a throwaway empty PostgreSQL database.
-  2. Restore the latest backup snapshot (and test PITR replay to a recent timestamp).
-  3. Point `TEST_DATABASE_URL` at the restored copy, verify row counts and `audit_logs` integrity, and confirm `GET /api/health` returns `ok: true`.
+  1. Provision a throwaway empty PostgreSQL database (`planner_restore_test`).
+  2. Restore the latest backup snapshot:
+     ```bash
+     pg_restore --clean --if-exists --no-owner --no-privileges -d "$TEST_DATABASE_URL" /backups/planner_YYYYMMDD.dump
+     ```
+     (Also verify PITR replay to a recent timestamp on managed Postgres.)
+  3. Point `TEST_DATABASE_URL` at the restored copy, verify row counts and `audit_logs` integrity, and confirm `GET /api/health` returns `ok: true` and `queue: "ok"`.
   4. Record date, recovery duration, and verifier sign-off; drop the temporary database.
 
 ## 6. Secret Rotation Guide

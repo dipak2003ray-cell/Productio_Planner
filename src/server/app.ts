@@ -1,6 +1,6 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import path from 'node:path';
-import { checkDatabaseHealth } from './db/pool.js';
+import { checkDatabaseHealth, query } from './db/pool.js';
 import { authRouter } from './auth/routes.js';
 import { rateLimitMiddleware } from './auth/middleware.js';
 import { adminRouter } from './routes/admin.js';
@@ -73,13 +73,36 @@ export function createApiApp(): express.Express {
 
   app.use(express.json({ limit: '2mb' }));
 
-  // Health endpoints (Section 19)
+  // Health endpoints (Section 19: database and queue status)
   const healthHandler = async (_req: Request, res: Response) => {
     const db = await checkDatabaseHealth();
+    let queueInfo: { status: string; queued: number | null; running: number | null } = {
+      status: db.connected ? 'ok' : 'unavailable',
+      queued: null,
+      running: null,
+    };
+    if (db.connected) {
+      try {
+        const qRes = await query<{ queued: string; running: string }>(
+          `SELECT COUNT(*) FILTER (WHERE status = 'queued')::text AS queued,
+                  COUNT(*) FILTER (WHERE status = 'running')::text AS running
+             FROM jobs_queue
+            WHERE is_active = true`,
+        );
+        queueInfo = {
+          status: 'ok',
+          queued: Number(qRes.rows[0]?.queued ?? 0),
+          running: Number(qRes.rows[0]?.running ?? 0),
+        };
+      } catch {
+        queueInfo = { status: 'degraded', queued: null, running: null };
+      }
+    }
     res.status(db.connected || !db.configured ? 200 : 503).json({
       ok: db.connected,
       database: db.configured ? (db.connected ? 'connected' : 'error') : 'not_configured',
-      queue: db.connected ? 'database_ready' : 'unavailable',
+      queue: queueInfo.status,
+      queue_counts: { queued: queueInfo.queued, running: queueInfo.running },
       message: db.error || null,
     });
   };
